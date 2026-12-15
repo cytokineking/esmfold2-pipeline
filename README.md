@@ -11,6 +11,8 @@ and VHH campaigns: give it a target (a sequence or a structure), point it at the
 epitope you care about, and it generates, scores, validates, and ranks binder
 designs across your GPUs.
 
+> **Run with zero setup:** ESMFold2 Pipeline runs as a managed workflow on [Ariax Bio](https://www.ariax.bio/resources/esmfold2-pipeline-arrives-at-ariax-bio) — pay strictly for elapsed GPU seconds with no subscription ([ESMFold2-pipeline setup guide](https://www.ariax.bio/docs/esmfold2-pipeline-project-setup)).
+
 ```mermaid
 flowchart LR
     T["Target<br/>sequence · structure · multi-chain<br/>+ optional hotspots"] --> D["ESMFold2<br/>binder design"]
