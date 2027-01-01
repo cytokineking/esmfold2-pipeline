@@ -2,171 +2,194 @@
 
 [← Back to README](../README.md) · [Documentation index](README.md)
 
-For the Apple Silicon preview, use the [Mac installation and design guide](apple-silicon.md).
-The instructions below describe the Linux CUDA installation.
-
 ## Requirements
 
-### Hardware
+### Linux / NVIDIA CUDA
 
-Use a CUDA-capable NVIDIA GPU. An 80 GB GPU is strongly recommended.
+- **GPU:** CUDA-capable NVIDIA GPU; 80 GB VRAM recommended (tested on A100 80 GB,
+  H100 80 GB, H200, RTX PRO 6000 Blackwell, B200, and B300). Multi-GPU execution
+  runs one worker process per GPU.
+- **CUDA & software:** Linux host with `git`, `g++`, CUDA 12.8+ toolkit
+  (`nvcc`, `cublas_v2.h`, `libcublas`, `libcublasLt` for building `cf-af3`), and
+  Python 3.12 (installed automatically by `uv`). Blackwell GPUs require CUDA
+  12.8+. Both CUDA 12.8 (`cu128`, default) and CUDA 13.0 (`cu130`) are supported
+  via `ESMFOLD2_TORCH_BACKEND`.
+- **Disk:** Plan for at least 50 GB free before campaign outputs (roughly 26 GB
+  for preloaded `cutoff2025` + `fast-cutoff2025` Hugging Face checkpoints,
+  5.5 GB for the checkout and virtual environment, and ~0.5 GB for Mol-1 int8
+  weights).
 
-Practical choices:
+### Apple Silicon
 
-- Recommended: H100 80 GB, H200, A100 80 GB, NVIDIA RTX PRO 6000 Blackwell, or
-  B200.
-- The RTX PRO 6000 Blackwell is a strong, cost-effective choice — it outperforms
-  the A100 and H100 on this workload.
-- scFv, VHH, and long target/binder complexes require more memory and run
-  slower than short miniprotein campaigns.
-- Multi-GPU execution uses one worker process per GPU. It does not split a
-  single design across GPUs.
+Native arm64 macOS with `git`, `uv`, Xcode Command Line Tools (for compiling
+`cf-af3` Metal), and ~25 GB free for the first-use Hugging Face checkpoint
+cache. See [Apple Silicon](#apple-silicon) below and the
+[Apple Silicon guide](apple-silicon.md).
 
-**Validated configurations.** All of the GPUs above have been tested with
-**CUDA 12.8**. The Blackwell GPUs (RTX PRO 6000 Blackwell, B200) require CUDA
-12.8 or later.
+### Google Cloud TPU
 
-Keep enough local disk for Hugging Face model cache files, the project
-environment, and campaign outputs. On a fresh H100 instance, the default
-installer with `cutoff2025` and `fast-cutoff2025` preloaded used about 32 GB:
-roughly 26 GB for Hugging Face checkpoints, 5.5 GB for the checkout plus
-virtual environment, 0.5 GB for the uv cache, and 0.2 GB for uv itself. Plan
-for at least 50 GB free for installation and initial checks, and more for real
-campaign outputs.
+Cloud TPU VM (`v5e`, `v6e`, or `v5p`) with Python 3.12, `git`, `g++`, and JAX
+with TPU support (`mol1_tpu` runs Mol-1 validation natively on TPU). See
+[Google Cloud TPU](#google-cloud-tpu).
 
-### Software
+## Linux / CUDA
 
-- Linux GPU host recommended.
-- Python 3.12 recommended because the current ESM package is pinned to Python
-  3.12.
-- NVIDIA driver with CUDA-capable GPU access. Validated with **CUDA 12.8**
-  (required for Blackwell GPUs such as the RTX PRO 6000 Blackwell and B200).
-- `git` for cloning the repository.
-
-## Install
-
-Clone the pipeline repo and run the installer:
+Clone the repository and run the installer:
 
 ```bash
 git clone https://github.com/cytokineking/esmfold2-pipeline.git
 cd esmfold2-pipeline
 ./install.sh
-```
-
-The installer installs `uv` if needed, installs Python 3.12, clones or updates
-[Biohub ESM](https://github.com/Biohub/esm), syncs this pipeline environment,
-installs ESM into that environment, installs the default ESMFold2 accelerator
-packages (`xformers` and cuEquivariance), and pre-downloads the common ESMFold2
-checkpoints. It installs into `$HOME/esmfold2` by default and writes
-`$HOME/esmfold2/env.sh`.
-
-The installer does not modify system Python and does not run system `pip` or
-`python -m pip`. The only user-level Python tool it installs is `uv`; Python
-package dependencies are managed by `uv` inside this project's environment.
-When Protenix validation support is enabled, the installer also ensures HMMER is
-available for VHH MSA preparation, using `apt-get` or Homebrew when `hmmscan` is
-not already on `PATH`.
-
-After installation, activate the environment and run a preflight:
-
-```bash
 source "$HOME/esmfold2/env.sh"
-cd "$ESMFOLD2_PIPELINE_DIR"
-uv run esmfold2-pipeline check-env --esm-repo "$ESM_REPO"
-
-# Optional tutorial rollback preflight.
-ESMFOLD2_PIPELINE_DESIGN_BACKEND=tutorial \
-  uv run esmfold2-pipeline check-env --esm-repo "$ESM_REPO"
 ```
 
-## Design backend
+By default, `./install.sh` installs into `$HOME/esmfold2` (without touching
+system Python) and sets up:
 
-The default backend is the **local design loop**: model loading, forward calls,
-and folding stay in ESM-owned runtime APIs, while the pipeline owns prompt
-planning, loss composition, PLM regularization, and loop control. This is what
-you want for normal use.
+1. `uv`, Python 3.12, a pinned [Biohub ESM](https://github.com/Biohub/esm)
+   checkout, and the qualified ESM Transformers runtime.
+2. Default ESMFold2 accelerator packages (`xformers` and `cuequivariance`
+   `cu12`/`cu13`) plus **`ariax-formers`** for fused attention and
+   triangle kernels.
+3. The default **Mol-1 validator** (`cf-af3` compiled via
+   `scripts/install_mol1.sh` into `.esmfold2-tools/cf-af3` and quantized weights
+   `mol1.int8.bin.zst` in `~/.cache/localfold`).
+4. Preloaded ESMFold2 checkpoints (`cutoff2025` and `fast-cutoff2025`).
+5. `$HOME/esmfold2/env.sh` exporting `ESM_REPO`, `ESMFOLD2_PIPELINE_DIR`,
+   `CF_AF3_BIN`, and `LOCALFOLD_WEIGHTS_DIR`.
 
-The older tutorial-backed path remains available as an explicit rollback via the
-`ESMFOLD2_PIPELINE_DESIGN_BACKEND=tutorial` environment variable (shown in the
-optional preflight above). Use it only if you need to reproduce the original
-cookbook tutorial design loop.
+Default installs do **not** install Protenix V2, system HMMER, `abnumber`, or
+`anarcii`; Mol-1 validates miniprotein, VHH, and scFv campaigns without them.
 
-## Common installer options
+### Installer options
 
 ```bash
 ./install.sh --prefix /opt/esmfold2
-./install.sh --esm-repo /path/to/existing/esm
-./install.sh --esm-ref main
+./install.sh --esm-repo /path/to/existing/esm --esm-ref main
 ./install.sh --preload-models cutoff2025,fast-cutoff2025
 ./install.sh --skip-model-preload
-./install.sh --protenix-checkpoint-dir /path/to/protenix-checkpoints
-./install.sh --skip-protenix-checkpoint-download
+./install.sh --ariax-formers-source /path/to/ariax-formers
+./install.sh --no-ariax-formers
 ./install.sh --no-accelerators
-./install.sh --no-hmmer
-./install.sh --no-protenix
+./install.sh --no-mol1
+./install.sh --mol1-weights-dir /shared/localfold
+./install.sh --skip-mol1-weights
+./install.sh --mol1-ref <git-ref>
+./install.sh --mol1-expected-sha256 <sha256>
+./install.sh --mol1-archs "80 89 90 120"   # required on GPU-less build nodes
+./install.sh --with-protenix               # opt in to Protenix V2 + HMMER/abnumber/anarcii
+./install.sh --no-check
 ```
 
-scFv and VHH design campaigns do not require antibody annotation packages for
-CDR definition. VHH validation with `validation.msa.use_msa: true` does require
-VHH numbering during MSA prefetch, so the installer adds `abnumber` and
-`anarcii` to the pipeline environment and checks that HMMER's `hmmscan` is on
-`PATH`.
+Key environment overrides:
 
-The default accelerator package set is `xformers`, `cuequivariance`,
-`cuequivariance-torch`, and `cuequivariance-ops-torch-cu12`. Use
-`ESMFOLD2_ACCELERATOR_SPECS` to override that list, or `--no-accelerators` when
-installing on a system where those wheels are unavailable. `transformer-engine`
-and `flash-attn` remain system-specific optional installs.
+| Variable | Effect |
+| --- | --- |
+| `ESMFOLD2_TORCH_BACKEND` | `cu128` (default) or `cu130` (selects matching `cuequivariance-ops-torch-cu12`/`cu13`). |
+| `ESMFOLD2_INSTALL_ARIAX_FORMERS=0` | Same as `--no-ariax-formers` (uses cuEquivariance/stock fallback). |
+| `ESMFOLD2_INSTALL_MOL1=0` | Same as `--no-mol1`. |
+| `ESMFOLD2_INSTALL_PROTENIX=1` | Same as `--with-protenix`. |
+| `ESMFOLD2_ACCELERATOR_SPECS` | Override default `xformers` + `cuequivariance` wheel specs. |
+| `ESMFOLD2_TOOLS_DIR` | Directory where `cf-af3` is installed (default: `<repo>/.esmfold2-tools`). |
+| `LOCALFOLD_WEIGHTS_DIR` | Directory containing `mol1.int8.bin.zst` (default: `~/.cache/localfold`). |
 
-## First-run and preload behavior
+### Model preload and Hugging Face Xet
 
-By default, install preloads `cutoff2025` and `fast-cutoff2025` so the first
-production run and first quick check do not pay the checkpoint download
-cost. This makes installation slower on a fresh machine, but shifts the wait to
-setup time. Use `--preload-models` to choose a different comma/space separated
-set, or `--skip-model-preload` if you want installation to stop after the
-environment check.
+Preloading `cutoff2025` and `fast-cutoff2025` moves checkpoint downloads into
+setup time. Pass `--skip-model-preload` to defer downloads until first run.
 
-With the default preloads, expect the installer to use about 30–35 GB before
-campaign outputs. Skipping model preload substantially reduces initial disk use,
-but the same checkpoint cache will be populated later on the first model
-preflight or launch.
+Model preflight and run commands set `HF_HUB_DISABLE_XET=1` by default to avoid
+stalled transfers on large checkpoints. Pass `--enable-hf-xet` on CLI commands
+to re-enable Xet.
 
-The first model preload, preflight, or launch on a new machine is slower because
-ESMC and ESMFold2 checkpoints are downloaded and deserialized before design
-starts. The commands print progress messages for the major phases; during
-first-time checkpoint downloads, GPU memory can remain low for several minutes.
+### Design backend
 
-The optional Protenix validation runtime has its own cold-start costs. The
-installer downloads and verifies the Protenix checkpoint when validation support
-is enabled. The first real Protenix validation run on a fresh OS image can also
-spend several minutes loading that checkpoint and compiling CUDA extensions
-before writing output structures. If a validation attempt times out during this
-one-time warmup but the retry budget is not exhausted, `launch`/`validate`
-retries the task and records the transient failed attempt in the campaign
-attempt log. The command succeeds once the final validation task state is clean.
+The default backend (`ESMFOLD2_PIPELINE_DESIGN_BACKEND=local`) runs the
+pipeline's local design loop over ESM-owned runtime APIs. Set
+`ESMFOLD2_PIPELINE_DESIGN_BACKEND=tutorial` only if you need to reproduce the
+legacy cookbook tutorial loop.
 
-### Hugging Face Xet backend
+## Apple Silicon
 
-On some hosts, Hugging Face's Xet transfer backend can stall on large checkpoint
-downloads. Model preflight and run commands set `HF_HUB_DISABLE_XET=1` by
-default. Pass `--enable-hf-xet` when you want to leave that backend enabled.
+```bash
+./install-macos.sh
+source "$HOME/esmfold2-mac/env.sh"
+esmfold2-pipeline check-env --esm-repo "$ESM_REPO" --local-runtime
+esmfold2-pipeline check-mol1
+```
 
-## Optional Protenix validation runtime
+`./install-macos.sh` installs Python 3.12 with PyTorch/MPS into
+`$HOME/esmfold2-mac`, installs `ariax-formers` best-effort, builds
+the Metal `cf-af3` binary and downloads `mol1.int8.bin.zst`, and writes
+`$HOME/esmfold2-mac/env.sh`. Common flags:
 
-By default, the installer also prepares the optional Protenix validation runtime.
-It creates a sibling Protenix virtual environment, installs the
+- `--prefix DIR` — custom install root
+- `--no-ariax-formers` / `--ariax-formers-source SPEC`
+- `--no-mol1`, `--mol1-weights-dir DIR`, `--skip-mol1-weights`, `--mol1-ref REF`
+- `--protenix-data DIR` — opt in to Protenix V2 using a local data root
+  containing `checkpoint/protenix-v2.pt`
+
+See the [Apple Silicon guide](apple-silicon.md) for memory tuning and Metal
+Mol-1 details.
+
+## Google Cloud TPU
+
+On Cloud TPU VMs (`v5e`, `v6e`, `v5p`), `scripts/install_mol1.sh` builds CPU
+`af3-featurise` from `sokrypton/colabfold-cpp`, fetches `mol1.int8.bin.zst`, and
+installs a drop-in `cf-af3` wrapper backed by vendored JAX + Pallas Mosaic
+(`esmfold2_pipeline.validation.mol1_tpu`):
+
+```bash
+bash scripts/install_mol1.sh --tpu --python=/path/to/tpu-venv/bin/python
+```
+
+Cloud TPU hosts are auto-detected via `/dev/accel0`, TPU environment variables,
+or VFIO vendor `0x1ae0`; `--tpu` forces the TPU backend explicitly. The wrapper
+defaults `JAX_COMPILATION_CACHE_DIR` to `$HOME/.cache/esmfold2/mol1_tpu_xla`
+so compiled XLA executables persist across runs.
+
+## Optional Protenix V2
+
+Protenix V2 (`protenix-v2`) is an optional additional evaluator (off by
+default):
+
+```bash
+# Linux / CUDA
+./install.sh --with-protenix
+
+# Optional overrides
+./install.sh --with-protenix \
+  --protenix-checkpoint-dir /shared/protenix-checkpoints \
+  --skip-protenix-checkpoint-download
+```
+
+`--with-protenix` creates a separate `$PREFIX/protenix-venv`, installs the
 template-capable [`cytokineking/Protenix`](https://github.com/cytokineking/Protenix)
-fork, downloads `protenix-v2.pt` from the Hugging Face mirror into
-`$HOME/esmfold2/protenix-checkpoints`, verifies the checkpoint SHA-256, and
-exports `PROTENIX_PYTHON` and `PROTENIX_CHECKPOINT_DIR` in `env.sh`.
+fork (with workstation Blackwell `sm_120` extension support), downloads and
+SHA-256-verifies `protenix-v2.pt` into `$PREFIX/protenix-checkpoints`, installs
+`abnumber`, `anarcii`, and system `hmmer` (for VHH binder MSAs; skip system
+HMMER with `--no-hmmer`), and exports `PROTENIX_PYTHON` and
+`PROTENIX_CHECKPOINT_DIR` in `env.sh`. `--no-protenix` remains accepted for
+script compatibility.
 
-Use `--protenix-source` to point at another checkout or package,
-`--protenix-checkpoint-dir` for a preseeded or shared weight directory, or
-`--skip-protenix-checkpoint-download` when the directory will be populated
-separately. Use `--no-protenix` when you only want the ESMFold2 design
-pipeline.
+On Apple Silicon, pass `--protenix-data /path/to/protenix-data` to
+`./install-macos.sh`.
 
-Protenix validation supports miniprotein and VHH campaigns, plus built-in scFv
-campaigns when bundled structural framework templates are used. See
-[Validation](validation.md) for the validation lifecycle.
+## Verification
+
+Run the read-only preflight commands after sourcing `env.sh`:
+
+```bash
+# ESM, Torch, CUDA/MPS, and local runtime APIs
+uv run esmfold2-pipeline check-env --esm-repo "$ESM_REPO"
+
+# Default Mol-1 validator (cf-af3 binary, weights, device visibility)
+uv run esmfold2-pipeline check-mol1
+uv run esmfold2-pipeline check-mol1 --verify-sha256
+
+# Generic validation env check (defaults to Mol-1; checks Protenix with --model protenix-v2)
+uv run esmfold2-pipeline validate-check-env
+
+# Optional Protenix V2 check (when installed via --with-protenix or --protenix-data)
+uv run esmfold2-pipeline check-protenix
+```

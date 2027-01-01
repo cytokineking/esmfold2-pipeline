@@ -5,6 +5,7 @@ from esmfold2_pipeline.db.store import (
     MsaJobClaim,
     ShardClaim,
     ValidationClaim,
+    ValidationLeaseLostError,
     connect_database,
     initialize_database,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "MsaJobClaim",
     "ShardClaim",
     "ValidationClaim",
+    "ValidationLeaseLostError",
     "connect_database",
     "initialize_database",
 ]

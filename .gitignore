@@ -12,5 +12,6 @@ dist/
 build/
 *.egg-info/
 example_input_structures/
-docs/
+docs/*
+!docs/AI_POLICY_RATIONALE.md
 configs/

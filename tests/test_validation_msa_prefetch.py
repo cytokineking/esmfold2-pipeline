@@ -1159,13 +1159,47 @@ class ValidationMsaPrefetchTest(unittest.TestCase):
             self.assertEqual(claim.attempt_count, 1)
             conn.close()
 
+    def test_mol1_skips_msa_prefetch_while_dual_and_legacy_protenix_enqueue(self) -> None:
+        msa_cfg = {"use_msa": True, "target": "server", "server_url": "https://msa.example"}
+        for label, validation, expect_skip in (
+            ("default_mol1", {"msa": msa_cfg}, True),
+            ("dual_protenix_enabled", {"protenix": {"enabled": True}, "msa": msa_cfg}, False),
+            ("additional_models_protenix", {"additional_models": ["protenix-v2"], "msa": msa_cfg}, False),
+            ("legacy_protenix_block", {"protenix": {"use_msa": True}, "msa": {"target": "server", "server_url": "https://msa.example"}}, False),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_target_template(root)
+                conn = _campaign_db(root, model=None, validation=validation)
+                store = CampaignStore(conn)
+                _insert_completed_candidate(store, iptm=0.85)
+                msgs: list[str] = []
+                res = enqueue_msa_prefetch_for_candidate(root, store=store, candidate_id="cand_000000_0000", critic_metrics={"iptm": 0.85}, log=msgs.append)
+                self.assertEqual(res.skipped, expect_skip)
+                if expect_skip:
+                    self.assertEqual(res.queued_jobs, 0)
+                    self.assertTrue(any("Mol-1 validator (mol-1)" in m for m in msgs))
+                else:
+                    self.assertGreater(res.queued_jobs, 0)
+                conn.close()
+
 
 def _campaign_db(
     root: Path,
     *,
     validation: dict,
     target: dict | None = None,
+    model: str | None = "protenix-v2",
 ) -> object:
+    validation_payload = dict(validation)
+    if (
+        model is not None
+        and not any(
+            key in validation_payload
+            for key in ("model", "model_name", "validate_model", "validator")
+        )
+    ):
+        validation_payload["model"] = model
     conn = initialize_database(
         root / "campaign.sqlite",
         config_hash="prefetch-test",
@@ -1173,7 +1207,7 @@ def _campaign_db(
             "target": target or {"name": "target", "sequence": "GGGG"},
             "binder": {"scaffold": "miniprotein"},
             "campaign": {"num_designs": 1},
-            "validation": validation,
+            "validation": validation_payload,
         },
     )
     store = CampaignStore(conn)

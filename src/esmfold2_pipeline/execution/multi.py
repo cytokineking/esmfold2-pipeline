@@ -18,6 +18,10 @@ from esmfold2_pipeline.execution.recovery import (
     resolve_stale_after_seconds,
     stale_before_timestamp,
 )
+from esmfold2_pipeline.runtime.memory import (
+    detect_tpu_host,
+    tpu_chip_isolation_env,
+)
 
 
 @dataclass(frozen=True)
@@ -316,6 +320,13 @@ def _worker_command(
     return command
 
 
+_DESIGN_OVERRIDE_ENV_KEYS = (
+    "ESMFOLD2_KERNEL_BACKEND",
+    "ESMFOLD2_EARLY_EXIT_MODE",
+    "ESMFOLD2_DESIGN_BATCH_SIZE",
+)
+
+
 def _worker_env(
     *,
     gpu_id: str,
@@ -324,11 +335,28 @@ def _worker_env(
 ) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    env["CUDA_VISIBLE_DEVICES"] = gpu_id
+    detect_env = {**env, **extra_env} if extra_env else env
+    if detect_tpu_host(env=detect_env):
+        chip_token = str(gpu_id).split(",", 1)[0].strip()
+        if chip_token.isdigit():
+            env.update(tpu_chip_isolation_env(int(chip_token)))
+        else:
+            env["TPU_VISIBLE_CHIPS"] = gpu_id
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = gpu_id
     if disable_hf_xet:
         env["HF_HUB_DISABLE_XET"] = "1"
     if extra_env:
         env.update(extra_env)
+    for key in _DESIGN_OVERRIDE_ENV_KEYS:
+        if extra_env is not None and key in extra_env:
+            value = extra_env[key]
+        else:
+            value = os.environ.get(key)
+        if value is None or not str(value).strip():
+            env.pop(key, None)
+        else:
+            env[key] = str(value).strip()
     return env
 
 

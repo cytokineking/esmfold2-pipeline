@@ -43,6 +43,7 @@ case "${actual_cuda_compiler}" in
   13.0) test ! -e /usr/local/cuda-12.8 ;;
   *) echo "unsupported qualified CUDA compiler: ${actual_cuda_compiler}" >&2; exit 1 ;;
 esac
+
 jq -e '
   .schema_version == 2 and
   (.models_preloaded | type == "array" and length > 0) and
@@ -57,23 +58,45 @@ jq -e '
   (.torch_backend == "cu128" or .torch_backend == "cu130") and
   (.accelerator_backend == "cu12" or .accelerator_backend == "cu13") and
   (.cuda_runtime | type == "string" and length > 0) and
-  (.protenix_cuda_runtime | type == "string" and length > 0) and
   (.cuequivariance_version | type == "string" and length > 0) and
-  .cuequivariance_version == .protenix_cuequivariance_version and
-  .cuda_runtime == .protenix_cuda_runtime and
   (.cuda_runtime | split(".")[0]) == (.cuda_compiler | split(".")[0]) and
   (.torch_backend | sub("^cu"; "") | .[0:2]) == (.cuda_runtime | split(".")[0]) and
   (if .torch_backend == "cu128" then .accelerator_backend == "cu12" else .accelerator_backend == "cu13" end) and
+  (((if has("protenix_installed") then .protenix_installed else (.protenix_checkpoint_sha256 != null) end) | not) or (
+    (.protenix_cuda_runtime | type == "string" and length > 0) and
+    .cuequivariance_version == .protenix_cuequivariance_version and
+    .cuda_runtime == .protenix_cuda_runtime
+  )) and
+  (((if has("mol1_installed") then .mol1_installed else false end) | not) or (
+    (.mol1_weights_sha256 | type == "string" and length == 64)
+  )) and
   .model_file_count > 0 and
   .model_bytes > 0
 ' "${image_manifest}" >/dev/null
+
+mol1_installed="$(jq -r 'if has("mol1_installed") then .mol1_installed else false end' "${image_manifest}")"
+protenix_installed="$(jq -r 'if has("protenix_installed") then .protenix_installed else (.protenix_checkpoint_sha256 != null) end' "${image_manifest}")"
+expected_ariax_version="$(jq -r '.ariax_formers_version // "absent"' "${image_manifest}")"
+
 test "$("${CHECKOUT}/.venv/bin/python" -c 'import torch; print(torch.version.cuda or "unknown")')" = "$(jq -r '.cuda_runtime' "${image_manifest}")"
 test "$("${CHECKOUT}/.venv/bin/python" -c 'import importlib.metadata; print(importlib.metadata.version("transformers"))')" = "4.57.6"
 test "$(jq -r '.esm_commit' "${image_manifest}")" = "ba4d7124864eed323a93bf3cfefcd958f573b75a"
-test "$("${PROTENIX_PYTHON}" -c 'import torch; print(torch.version.cuda or "unknown")')" = "$(jq -r '.protenix_cuda_runtime' "${image_manifest}")"
+
+ariax_formers_verified=false
+if [[ "${expected_ariax_version}" != "absent" ]]; then
+  actual_ariax_version="$("${CHECKOUT}/.venv/bin/python" -c 'import importlib.metadata; print(importlib.metadata.version("ariax-formers"))')"
+  test "${actual_ariax_version}" = "${expected_ariax_version}"
+  ariax_formers_verified=true
+fi
+
 accelerator_backend="$(jq -r '.accelerator_backend' "${image_manifest}")"
 cuequivariance_version="$(jq -r '.cuequivariance_version' "${image_manifest}")"
-for accelerator_python in "${CHECKOUT}/.venv/bin/python" "${PROTENIX_PYTHON}"; do
+accelerator_pythons=("${CHECKOUT}/.venv/bin/python")
+if [[ "${protenix_installed}" == "true" ]]; then
+  test "$("${PROTENIX_PYTHON}" -c 'import torch; print(torch.version.cuda or "unknown")')" = "$(jq -r '.protenix_cuda_runtime' "${image_manifest}")"
+  accelerator_pythons+=("${PROTENIX_PYTHON}")
+fi
+for accelerator_python in "${accelerator_pythons[@]}"; do
 "${accelerator_python}" - "${accelerator_backend}" "${cuequivariance_version}" <<'PY'
 import importlib.metadata
 import sys
@@ -95,12 +118,38 @@ else:
     raise SystemExit(f"mixed cuEquivariance accelerator packages: {expected} and {opposite}")
 PY
 done
+
 test "$(sha256sum "${sbom}" | awk '{print $1}')" = "$(jq -r '.sbom_sha256' "${image_manifest}")"
 test "$(sha256sum "${os_packages}" | awk '{print $1}')" = "$(jq -r '.os_packages_sha256' "${image_manifest}")"
 test "$(sha256sum "${model_manifest}" | awk '{print $1}')" = "$(jq -r '.model_manifest_sha256' "${image_manifest}")"
 test "$(sha256sum "${CHECKOUT}/uv.lock" | awk '{print $1}')" = "$(jq -r '.uv_lock_sha256' "${image_manifest}")"
 test "$(sha256sum "${CHECKOUT}/deploy/image/bootstrap-image.sh" | awk '{print $1}')" = "$(jq -r '.bootstrap_sha256' "${image_manifest}")"
-test "$(sha256sum "${PROTENIX_CHECKPOINT_DIR}/protenix-v2.pt" | awk '{print $1}')" = "$(jq -r '.protenix_checkpoint_sha256' "${image_manifest}")"
+
+mol1_verified=false
+if [[ "${mol1_installed}" == "true" ]]; then
+  test -x "${CF_AF3_BIN}"
+  cf_af3_help="$("${CF_AF3_BIN}" --help 2>&1)"
+  grep -q -- '--model' <<< "${cf_af3_help}"
+  mol1_weights_file=""
+  for candidate in \
+    "${LOCALFOLD_WEIGHTS_DIR}/mol1.int8.bin.zst" \
+    "${LOCALFOLD_WEIGHTS_DIR}/af3am-mol1/mol1.int8.bin.zst"
+  do
+    if [[ -f "${candidate}" ]]; then
+      mol1_weights_file="${candidate}"
+      break
+    fi
+  done
+  test -n "${mol1_weights_file}"
+  test "$(sha256sum "${mol1_weights_file}" | awk '{print $1}')" = "$(jq -r '.mol1_weights_sha256' "${image_manifest}")"
+  "${CHECKOUT}/.venv/bin/python" -c 'import esmfold2_pipeline.validation.mol1_tpu as m; assert hasattr(m, "verify_weight_sha256")'
+  mol1_verified=true
+fi
+
+protenix_verified=false
+if [[ "${protenix_installed}" == "true" ]]; then
+  test "$(sha256sum "${PROTENIX_CHECKPOINT_DIR}/protenix-v2.pt" | awk '{print $1}')" = "$(jq -r '.protenix_checkpoint_sha256' "${image_manifest}")"
+fi
 
 # The reusable image runs with HF_HUB_OFFLINE=1. Exercise ESMFold2's actual
 # lazy CCD loader before GPU campaigns so a missing cache entry fails directly.
@@ -122,12 +171,14 @@ cleanup() {
 trap cleanup EXIT
 uv pip list --python "${CHECKOUT}/.venv/bin/python" --format json 2>/dev/null \
   | jq 'map({name,version}) | sort_by(.name)' > "${evidence_tmp}/pipeline-packages.json"
-uv pip list --python "${PROTENIX_PYTHON}" --format json 2>/dev/null \
-  | jq 'map({name,version}) | sort_by(.name)' > "${evidence_tmp}/protenix-packages.json"
 jq '.inventories.pipeline.packages' "${sbom}" > "${evidence_tmp}/expected-pipeline-packages.json"
-jq '.inventories.protenix.packages' "${sbom}" > "${evidence_tmp}/expected-protenix-packages.json"
 cmp "${evidence_tmp}/pipeline-packages.json" "${evidence_tmp}/expected-pipeline-packages.json"
-cmp "${evidence_tmp}/protenix-packages.json" "${evidence_tmp}/expected-protenix-packages.json"
+if [[ "${protenix_installed}" == "true" ]]; then
+  uv pip list --python "${PROTENIX_PYTHON}" --format json 2>/dev/null \
+    | jq 'map({name,version}) | sort_by(.name)' > "${evidence_tmp}/protenix-packages.json"
+  jq '.inventories.protenix.packages' "${sbom}" > "${evidence_tmp}/expected-protenix-packages.json"
+  cmp "${evidence_tmp}/protenix-packages.json" "${evidence_tmp}/expected-protenix-packages.json"
+fi
 dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort > "${evidence_tmp}/os-packages.txt"
 cmp "${os_packages}" "${evidence_tmp}/os-packages.txt"
 
@@ -145,7 +196,10 @@ while IFS= read -r model_record; do
   verified_model_bytes=$((verified_model_bytes + $(stat -c %s "${model_cache_root}/${model_relative}")))
 done < "${model_manifest}"
 test "${verified_model_bytes}" = "$(jq -r '.model_bytes' "${image_manifest}")"
-"${PROTENIX_PYTHON}" - <<'PY'
+
+required_commands=(cuobjdump curl flock ldd lsof nvidia-smi rclone pigz sqlite3 tmux)
+if [[ "${protenix_installed}" == "true" ]]; then
+  "${PROTENIX_PYTHON}" - <<'PY'
 from pathlib import Path
 import sysconfig
 
@@ -159,7 +213,10 @@ path = (
 if '("120", "120")' not in path.read_text():
     raise SystemExit(f"Protenix extension build omits sm_120: {path}")
 PY
-for command in cuobjdump curl flock ldd lsof nvidia-smi rclone pigz sqlite3 tmux hmmscan; do command -v "${command}" >/dev/null; done
+  required_commands+=(hmmscan)
+fi
+for command in "${required_commands[@]}"; do command -v "${command}" >/dev/null; done
+
 disk_gb="$(df -BG / | awk 'NR==2 {gsub(/G/,"",$2); print $2}')"
 [[ -n "${disk_gb}" ]]
 minimum_root_gb="$(jq -r '.minimum_root_gb // empty' "${image_manifest}")"
@@ -257,8 +314,15 @@ assert chain.hotspot_indices == (0, 9)
 assert tuple(residue.auth_seq_id for residue in chain.residues) == tuple(map(str, range(7, 17)))
 assert tuple(residue.label_seq_id for residue in chain.residues) == tuple(map(str, range(1, 11)))
 PY
+
 "${executable}" check-env --esm-repo "${ESM_REPO}"
-"${executable}" check-protenix --protenix-python "${PROTENIX_PYTHON}" --protenix-checkpoint-dir "${PROTENIX_CHECKPOINT_DIR}"
+if [[ "${mol1_installed}" == "true" ]]; then
+  "${executable}" check-mol1
+fi
+if [[ "${protenix_installed}" == "true" ]]; then
+  "${executable}" check-protenix --protenix-python "${PROTENIX_PYTHON}" --protenix-checkpoint-dir "${PROTENIX_CHECKPOINT_DIR}"
+  protenix_verified=true
+fi
 while IFS= read -r model; do
   "${executable}" check-models --esm-repo "${ESM_REPO}" --model "${model}"
 done < <(jq -r '.models_preloaded[]' "${image_manifest}")
@@ -276,6 +340,11 @@ if [[ "${RUN_MODALITY_SMOKES}" -eq 1 ]]; then
   test -s "${smoke_target}.partial"
   mv "${smoke_target}.partial" "${smoke_target}"
   SMOKE_TARGET_SHA256="$(sha256sum "${smoke_target}" | awk '{print $1}')"
+
+  smoke_validator="mol-1"
+  if [[ "${mol1_installed}" != "true" && "${protenix_installed}" == "true" ]]; then
+    smoke_validator="protenix-v2"
+  fi
 
   write_smoke_config() {
     local path="$1" scaffold="$2" binder_value="$3" seed="$4"
@@ -308,9 +377,12 @@ campaign:
   steps: 1
 
 validation:
-  model: protenix-v2
+  model: ${smoke_validator}
   top_k: all
   require_hotspot_contact: never
+EOF
+      if [[ "${smoke_validator}" == "protenix-v2" ]]; then
+        cat <<EOF
   protenix:
     use_template: true
     seeds: [101]
@@ -319,6 +391,19 @@ validation:
     n_cycle: 1
     keep_validation_debug: true
     timeout_seconds: 1800
+EOF
+      else
+        cat <<EOF
+  mol1:
+    use_template: true
+    seeds: [101]
+    samples: 1
+    steps: 1
+    recycles: 1
+    timeout_seconds: 900
+EOF
+      fi
+      cat <<EOF
   msa:
     use_msa: false
     target: none
@@ -356,26 +441,28 @@ EOF
     ' >/dev/null
   done
 
-  protenix_site_packages="$("${PROTENIX_PYTHON}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-  protenix_extension="$(
-    for extension_root in \
-      "${protenix_site_packages}/protenix/model/layer_norm" \
-      /root/.cache/torch_extensions
-    do
-      [[ -d "${extension_root}" ]] || continue
-      find "${extension_root}" -type f -name '*.so' \
-        -path '*fast_layer_norm_cuda_v2*' -print -quit
-    done | head -1
-  )"
-  test -n "${protenix_extension}"
-  cuda_major="$(jq -r '.cuda_compiler' "${image_manifest}" | cut -d. -f1)"
-  PROTENIX_EXTENSION_CUDART="libcudart.so.${cuda_major}"
-  ldd "${protenix_extension}" > "${evidence_tmp}/protenix-extension.ldd"
-  grep -q "${PROTENIX_EXTENSION_CUDART}" "${evidence_tmp}/protenix-extension.ldd"
-  cuobjdump -lelf "${protenix_extension}" > "${evidence_tmp}/protenix-extension.elf"
-  grep -q 'sm_100' "${evidence_tmp}/protenix-extension.elf"
-  grep -q 'sm_120' "${evidence_tmp}/protenix-extension.elf"
-  PROTENIX_EXTENSION_SHA256="$(sha256sum "${protenix_extension}" | awk '{print $1}')"
+  if [[ "${protenix_installed}" == "true" ]]; then
+    protenix_site_packages="$("${PROTENIX_PYTHON}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+    protenix_extension="$(
+      for extension_root in \
+        "${protenix_site_packages}/protenix/model/layer_norm" \
+        /root/.cache/torch_extensions
+      do
+        [[ -d "${extension_root}" ]] || continue
+        find "${extension_root}" -type f -name '*.so' \
+          -path '*fast_layer_norm_cuda_v2*' -print -quit
+      done | head -1
+    )"
+    test -n "${protenix_extension}"
+    cuda_major="$(jq -r '.cuda_compiler' "${image_manifest}" | cut -d. -f1)"
+    PROTENIX_EXTENSION_CUDART="libcudart.so.${cuda_major}"
+    ldd "${protenix_extension}" > "${evidence_tmp}/protenix-extension.ldd"
+    grep -q "${PROTENIX_EXTENSION_CUDART}" "${evidence_tmp}/protenix-extension.ldd"
+    cuobjdump -lelf "${protenix_extension}" > "${evidence_tmp}/protenix-extension.elf"
+    grep -q 'sm_100' "${evidence_tmp}/protenix-extension.elf"
+    grep -q 'sm_120' "${evidence_tmp}/protenix-extension.elf"
+    PROTENIX_EXTENSION_SHA256="$(sha256sum "${protenix_extension}" | awk '{print $1}')"
+  fi
 fi
 
 jq -n \
@@ -394,7 +481,12 @@ jq -n \
   --argjson disk_gb "${disk_gb}" \
   --argjson remote_qualified "$([[ -n "${REMOTE_BASE}" ]] && echo true || echo false)" \
   --argjson full "${RUN_MODALITY_SMOKES}" \
-  '{schema_version:2,qualified_at:$qualified_at,hostname:$hostname,gpu:$gpu,driver:$driver,cuda_compiler:$cuda_compiler,pipeline_commit:$pipeline_commit,disk_gb:$disk_gb,package_inventory_verified:true,model_inventory_verified:true,sbom_sha256:$sbom_sha256,model_manifest_sha256:$model_manifest_sha256,sqlite_backup:true,hidden_path_exclusion:true,pigz_archives:true,remote_round_trip:$remote_qualified,full_modality_validation:($full == 1),smoke_target_sha256:(if $smoke_target_sha256 == "" then null else $smoke_target_sha256 end),smoke_fixture_manifest_sha256:(if $smoke_fixture_manifest_sha256 == "" then null else $smoke_fixture_manifest_sha256 end),protenix_extension_sha256:(if $protenix_extension_sha256 == "" then null else $protenix_extension_sha256 end),protenix_extension_cudart:(if $protenix_extension_cudart == "" then null else $protenix_extension_cudart end),passed:true}' \
+  --argjson ariax_formers_verified "${ariax_formers_verified}" \
+  --argjson mol1_installed "$([[ "${mol1_installed}" == "true" ]] && echo true || echo false)" \
+  --argjson mol1_verified "${mol1_verified}" \
+  --argjson protenix_installed "$([[ "${protenix_installed}" == "true" ]] && echo true || echo false)" \
+  --argjson protenix_verified "${protenix_verified}" \
+  '{schema_version:2,qualified_at:$qualified_at,hostname:$hostname,gpu:$gpu,driver:$driver,cuda_compiler:$cuda_compiler,pipeline_commit:$pipeline_commit,disk_gb:$disk_gb,package_inventory_verified:true,model_inventory_verified:true,sbom_sha256:$sbom_sha256,model_manifest_sha256:$model_manifest_sha256,ariax_formers_verified:$ariax_formers_verified,mol1_installed:$mol1_installed,mol1_verified:$mol1_verified,protenix_installed:$protenix_installed,protenix_verified:$protenix_verified,sqlite_backup:true,hidden_path_exclusion:true,pigz_archives:true,remote_round_trip:$remote_qualified,full_modality_validation:($full == 1),smoke_target_sha256:(if $smoke_target_sha256 == "" then null else $smoke_target_sha256 end),smoke_fixture_manifest_sha256:(if $smoke_fixture_manifest_sha256 == "" then null else $smoke_fixture_manifest_sha256 end),protenix_extension_sha256:(if $protenix_extension_sha256 == "" then null else $protenix_extension_sha256 end),protenix_extension_cudart:(if $protenix_extension_cudart == "" then null else $protenix_extension_cudart end),passed:true}' \
   > "${OUTPUT_ROOT}/qualification.json"
 install -m 0644 "${OUTPUT_ROOT}/qualification.json" \
   /etc/esmfold2-pipeline/esmfold2-pipeline-qualification.json

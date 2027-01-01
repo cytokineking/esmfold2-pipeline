@@ -12,6 +12,7 @@ from numbers import Integral, Real
 from pathlib import Path
 import re
 import sqlite3
+from collections.abc import Collection, Mapping
 from typing import Any, Literal
 
 import yaml
@@ -158,6 +159,32 @@ POSE_AGREEMENT_FIELDS = [
 ]
 POSE_AGREEMENT_ERROR_FIELD = "pose_agreement_error"
 
+DEFAULT_VALIDATE_MODEL = "mol-1"
+REJECTING_POSE_STATUSES = frozenset(
+    {"pose_mismatch", "clash", "unverified_pose", "failed"}
+)
+
+MOL1_POSE_FIELDS = [
+    "pose_schema",
+    "pose_status",
+    "rejection_reason",
+    "ib_rmsd",
+    "epitope_rmsd",
+    "fnat",
+    "global_binder_rmsd",
+    "validation_iptm_source",
+    "validation_best_iptm",
+    "samples_parsed",
+    "sample_pose_pass_fraction",
+]
+
+SECONDARY_VALIDATOR_FIELDS = [
+    "secondary_validator_model",
+    "secondary_validator_iptm",
+    "secondary_validator_ipsae",
+    "secondary_validator_passed",
+]
+
 VALIDATION_MANIFEST_FIELDS = [
     "validation_rank",
     "candidate_id",
@@ -199,6 +226,7 @@ VALIDATION_MANIFEST_FIELDS = [
     "validation_id",
     "validator_config_hash",
     "validator_metric_scope",
+    *MOL1_POSE_FIELDS,
 ]
 
 VALIDATION_STRUCTURES_MANIFEST_FIELDS = [
@@ -233,6 +261,7 @@ VALIDATION_STRUCTURES_MANIFEST_FIELDS = [
     "validation_id",
     "validator_config_hash",
     "validator_metric_scope",
+    *MOL1_POSE_FIELDS,
 ]
 
 RANKING_DIAGNOSTIC_FIELDS = [
@@ -257,6 +286,7 @@ RANKING_DIAGNOSTIC_FIELDS = [
     "validation_iptm_pairs",
     "validation_ipSAE_pairs",
     "validation_chain_role_map",
+    *SECONDARY_VALIDATOR_FIELDS,
     "copied_esmfold2_structure",
     "copied_validator_structure",
 ]
@@ -322,6 +352,10 @@ class ValidationReportResult:
     def __post_init__(self) -> None:
         if not self.model_reports:
             raise ValueError("model_reports cannot be empty")
+
+    @property
+    def primary_report(self) -> ValidationModelReport:
+        return self.model_reports[0]
 
     @property
     def validated_dir(self) -> Path:
@@ -555,24 +589,52 @@ def export_campaign(
     )
 
 
-def report_validation(campaign_dir: str | Path) -> ValidationReportResult:
+def report_validation(
+    campaign_dir: str | Path,
+    model_name: str | None = None,
+    *,
+    active_validation_config_hashes: Mapping[str, str] | Collection[str] | None = None,
+) -> ValidationReportResult:
     """Write validation manifests and summary from SQLite and promoted CIFs."""
 
     root = Path(campaign_dir)
-    task_rows = _validation_task_rows(root)
-    structure_rows = _validation_structure_rows(root)
+    task_rows = _filter_rows_by_active_config_hashes(
+        _validation_task_rows(root),
+        active_validation_config_hashes,
+    )
+    structure_rows = _filter_rows_by_active_config_hashes(
+        _validation_structure_rows(root),
+        active_validation_config_hashes,
+    )
+    if model_name is not None:
+        normalized_filter = str(model_name).strip()
+        if not normalized_filter:
+            raise ValueError("model_name must be non-empty when specified")
+        task_rows = [
+            row
+            for row in task_rows
+            if _row_validator_model(row) == normalized_filter
+        ]
+        structure_rows = [
+            row
+            for row in structure_rows
+            if _row_validator_model(row) == normalized_filter
+        ]
+        model_names: tuple[str, ...] = (normalized_filter,)
+    else:
+        model_names = _validation_report_model_names(task_rows, structure_rows)
     reports = tuple(
         _write_validation_model_report(
             root,
-            model_name=model_name,
+            model_name=name,
             task_rows=[
-                row for row in task_rows if _row_validator_model(row) == model_name
+                row for row in task_rows if _row_validator_model(row) == name
             ],
             structure_rows=[
-                row for row in structure_rows if _row_validator_model(row) == model_name
+                row for row in structure_rows if _row_validator_model(row) == name
             ],
         )
-        for model_name in _validation_report_model_names(task_rows, structure_rows)
+        for name in model_names
     )
 
     return ValidationReportResult(model_reports=reports)
@@ -645,6 +707,7 @@ def analyze_campaign(
     top_k: int | None = None,
     max_binder_rmsd_angstrom: float | None = None,
     rmsd_weight: float | None = None,
+    active_validation_config_hashes: Mapping[str, str] | Collection[str] | None = None,
 ) -> AnalysisResult:
     """Rank validated designs and copy top-k paired structures for inspection."""
 
@@ -657,13 +720,17 @@ def analyze_campaign(
     analysis_dir = root / ANALYSIS_DIR
     plots_dir = analysis_dir / ANALYSIS_PLOTS_DIR
     top_ranked_dir = analysis_dir / ANALYSIS_TOP_RANKED_DIR
-    task_rows = _validation_task_rows(root)
+    task_rows = _filter_rows_by_active_config_hashes(
+        _validation_task_rows(root),
+        active_validation_config_hashes,
+    )
+    candidate_rows = _select_analysis_candidate_rows(task_rows)
     ranking_config = _analysis_ranking_config(
         root,
         max_binder_rmsd_angstrom=max_binder_rmsd_angstrom,
         rmsd_weight=rmsd_weight,
     )
-    scored_rows = _score_analysis_rows(task_rows, config=ranking_config)
+    scored_rows = _score_analysis_rows(candidate_rows, config=ranking_config)
     ranked_rows, diagnostic_rows = _finalize_analysis_rows(scored_rows)
 
     copied_designs = _write_top_ranked_structures(
@@ -725,20 +792,172 @@ def analyze_campaign(
     )
 
 
+def _is_mol1_model(model_name: str) -> bool:
+    n = str(model_name or "").strip().lower()
+    return n in {"mol-1", "mol1"} or n.startswith("mol-1-")
+
+
+def _is_protenix_model(model_name: str) -> bool:
+    return str(model_name or "").strip().lower().startswith("protenix")
+
+
+def _normalized_pose_status(value: Any) -> str | None:
+    text = str(value).strip().lower() if value not in (None, "") else ""
+    return text or None
+
+
+def _extract_rejection_reason(
+    column_value: Any,
+    metrics: dict[str, Any],
+    *,
+    pose_status: Any = None,
+    validation_passed: Any = None,
+    structure_status: Any = None,
+) -> str | None:
+    explicit = _first_nonempty(column_value, metrics.get("rejection_reason"))
+    if explicit is not None:
+        return str(explicit)
+    normalized_pose = _normalized_pose_status(pose_status)
+    if normalized_pose == "ok":
+        if _optional_bool_value(validation_passed) is False or str(structure_status or "") == "rejected":
+            fail_reason = _first_nonempty(metrics.get("fail_reason"))
+            return str(fail_reason) if fail_reason is not None else None
+        return None
+    reason = _first_nonempty(metrics.get("pose_reason"), metrics.get("fail_reason"))
+    return str(reason) if reason is not None else None
+
+
 def _validation_report_model_names(
-    task_rows: list[dict[str, Any]],
-    structure_rows: list[dict[str, Any]],
+    task_rows: list[dict[str, Any]], structure_rows: list[dict[str, Any]]
 ) -> tuple[str, ...]:
     models = sorted(
-        {
-            model
-            for row in [*task_rows, *structure_rows]
-            if (model := _row_validator_model(row))
-        }
+        {m for row in (*task_rows, *structure_rows) if (m := _row_validator_model(row))},
+        key=lambda name: (0 if _is_mol1_model(name) else 1, name),
     )
-    if not models:
-        return ("protenix-v2",)
-    return tuple(models)
+    return tuple(models) if models else (DEFAULT_VALIDATE_MODEL,)
+
+
+def _filter_rows_by_active_config_hashes(
+    rows: list[dict[str, Any]],
+    active_validation_config_hashes: Mapping[str, str] | Collection[str] | None,
+) -> list[dict[str, Any]]:
+    if active_validation_config_hashes is None:
+        return rows
+    if isinstance(active_validation_config_hashes, Mapping):
+        by_model = {
+            str(m).strip(): str(h).strip()
+            for m, h in active_validation_config_hashes.items()
+            if str(m).strip() and str(h).strip()
+        }
+        return [
+            r for r in rows
+            if by_model.get(_row_validator_model(r)) == str(r.get("validator_config_hash") or "").strip()
+        ]
+    if isinstance(active_validation_config_hashes, (str, bytes)):
+        raise TypeError(
+            "active_validation_config_hashes must be a mapping or collection of hashes, not a string"
+        )
+    allowed = {str(h).strip() for h in active_validation_config_hashes if str(h).strip()}
+    return [r for r in rows if str(r.get("validator_config_hash") or "").strip() in allowed]
+
+
+def _timestamp_sort_value(value: Any) -> tuple[int, float, str]:
+    text = str(value).strip() if value not in (None, "") else ""
+    if not text:
+        return (0, 0.0, "")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return (1, 0.0, text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (1, parsed.timestamp(), text)
+
+
+def _validation_recency_key(
+    row: dict[str, Any],
+) -> tuple[tuple[int, float, str], tuple[int, float, str], int, str]:
+    rowid = _optional_int_value(row.get("_rowid"))
+    return (
+        _timestamp_sort_value(row.get("completed_at")),
+        _timestamp_sort_value(row.get("_created_at")),
+        rowid if rowid is not None else -1,
+        str(row.get("validation_id") or ""),
+    )
+
+
+def _latest_row_per_model(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_model.setdefault(_row_validator_model(row), []).append(row)
+    latest: list[dict[str, Any]] = []
+    for model_rows in by_model.values():
+        terminal = [r for r in model_rows if str(r.get("_validator_status") or "") in {"completed", "failed"}]
+        if terminal:
+            latest.append(max(terminal, key=_validation_recency_key))
+        else:
+            latest.append(
+                max(
+                    model_rows,
+                    key=lambda r: (-_validation_status_order(r.get("_validator_status")), _validation_recency_key(r)),
+                )
+            )
+    return latest
+
+
+def _select_analysis_candidate_rows(task_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in task_rows:
+        grouped.setdefault(str(row.get("candidate_id") or ""), []).append(row)
+    selected: list[dict[str, Any]] = []
+    for raw_rows in grouped.values():
+        rows = _latest_row_per_model(raw_rows)
+        primary = min(rows, key=_primary_evaluator_sort_key)
+        merged = dict(primary)
+        primary_model = _row_validator_model(primary)
+        secondary_pool = [r for r in rows if _row_validator_model(r) != primary_model]
+        if secondary_pool:
+            sec = min(secondary_pool, key=_secondary_evaluator_sort_key)
+            has_sec_verdict = (
+                str(sec.get("_validator_status") or "") == "completed"
+                or sec.get("validator_passed") is not None
+                or _normalized_pose_status(sec.get("pose_status")) in REJECTING_POSE_STATUSES
+            )
+            merged.update(
+                {
+                    "secondary_validator_model": _row_validator_model(sec) or None,
+                    "secondary_validator_iptm": sec.get("validator_iptm"),
+                    "secondary_validator_ipsae": sec.get("validator_ipsae"),
+                    "secondary_validator_passed": _validation_task_passed(sec) if has_sec_verdict else None,
+                }
+            )
+        selected.append(merged)
+    return selected
+
+
+def _primary_evaluator_sort_key(row: dict[str, Any]) -> tuple[int, int, int, float, float, int, str, str]:
+    return (
+        0 if _is_mol1_model(_row_validator_model(row)) else 1,
+        _validation_status_order(row.get("_validator_status")),
+        0 if _validation_task_passed(row) else 1,
+        _descending(row.get("validator_iptm")),
+        _descending(row.get("validator_ipsae")),
+        _optional_int_value(row.get("selection_rank")) or 10**9,
+        _row_validator_model(row),
+        str(row.get("validation_id") or ""),
+    )
+
+
+def _secondary_evaluator_sort_key(row: dict[str, Any]) -> tuple[int, int, int, float, float, str, str]:
+    return (
+        0 if _is_protenix_model(_row_validator_model(row)) else 1,
+        _validation_status_order(row.get("_validator_status")),
+        0 if _validation_task_passed(row) else 1,
+        _descending(row.get("validator_iptm")),
+        _descending(row.get("validator_ipsae")),
+        _row_validator_model(row),
+        str(row.get("validation_id") or ""),
+    )
 
 
 def _row_validator_model(row: dict[str, Any]) -> str:
@@ -769,8 +988,8 @@ def _analysis_ranking_config(
     raw = raw if isinstance(raw, dict) else {}
 
     mode = str(raw.get("mode", DEFAULT_ANALYSIS_RANKING_MODE))
-    if mode not in ANALYSIS_RANKING_MODES:
-        choices = ", ".join(sorted(ANALYSIS_RANKING_MODES))
+    if mode not in ANALYSIS_RANKING_MODES and mode != "consensus_v2":
+        choices = ", ".join(sorted({*ANALYSIS_RANKING_MODES, "consensus_v2"}))
         raise ValueError(f"analysis.ranking.mode must be one of: {choices}")
 
     configured_max_rmsd = raw.get(
@@ -822,12 +1041,69 @@ def _ranking_weight(value: Any, name: str) -> float:
     return parsed
 
 
+def _is_consensus_v2_row(row: dict[str, Any]) -> bool:
+    return (
+        _is_mol1_model(_row_validator_model(row))
+        or str(row.get("pose_schema") or "").strip().lower() == "interface_v1"
+        or _normalized_pose_status(row.get("pose_status")) is not None
+    )
+
+
+def _optional_nonnegative_finite_float(value: Any) -> float | None:
+    parsed = _optional_float_value(value)
+    if parsed is None or not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _optional_unit_interval_float(value: Any) -> float | None:
+    parsed = _optional_float_value(value)
+    if parsed is None or not math.isfinite(parsed) or not 0 <= parsed <= 1:
+        return None
+    return parsed
+
+
+def _effective_analysis_rmsd(
+    row: dict[str, Any],
+    *,
+    use_consensus_v2: bool,
+) -> tuple[float | None, str]:
+    if use_consensus_v2:
+        ib_rmsd = _optional_nonnegative_finite_float(row.get("ib_rmsd"))
+        if ib_rmsd is not None:
+            return ib_rmsd, "interface backbone RMSD"
+    binder_rmsd = _optional_nonnegative_finite_float(
+        row.get("binder_ca_rmsd_after_target_alignment")
+    )
+    if binder_rmsd is not None:
+        return binder_rmsd, "binder CA RMSD"
+    if use_consensus_v2:
+        global_rmsd = _optional_nonnegative_finite_float(
+            row.get("global_binder_rmsd")
+        )
+        if global_rmsd is not None:
+            return global_rmsd, "global binder RMSD"
+        return None, "interface/binder RMSD"
+    return None, "binder CA RMSD"
+
+
 def _score_analysis_rows(
     rows: list[dict[str, Any]],
     *,
     config: AnalysisRankingConfig,
 ) -> list[dict[str, Any]]:
-    scored = [_score_analysis_row(row, config=config) for row in rows]
+    use_consensus_v2 = config.mode == "consensus_v2" or (
+        config.mode in {"auto", "consensus"}
+        and any(_is_consensus_v2_row(row) for row in rows)
+    )
+    scored = [
+        _score_analysis_row(
+            row,
+            config=config,
+            use_consensus_v2=use_consensus_v2,
+        )
+        for row in rows
+    ]
     _assign_pareto_fronts(scored)
     return scored
 
@@ -855,6 +1131,14 @@ def _compact_ranking_row(row: dict[str, Any]) -> dict[str, Any]:
         "validator_hotspot_distance_angstrom": row.get(
             "validator_hotspot_distance_angstrom"
         ),
+        "pose_status": row.get("pose_status"),
+        "ib_rmsd": row.get("ib_rmsd"),
+        "epitope_rmsd": row.get("epitope_rmsd"),
+        "fnat": row.get("fnat"),
+        "secondary_validator_model": row.get("secondary_validator_model"),
+        "secondary_validator_iptm": row.get("secondary_validator_iptm"),
+        "secondary_validator_ipsae": row.get("secondary_validator_ipsae"),
+        "secondary_validator_passed": row.get("secondary_validator_passed"),
         "esmfold2_structure": row.get("source_structure_path"),
         "validator_structure": row.get("validated_structure_path"),
     }
@@ -918,6 +1202,22 @@ def _compact_ranking_fields(rows: list[dict[str, Any]]) -> list[str]:
     for field in optional_fields:
         if not any(row.get(field) not in (None, "") for row in rows):
             fields.remove(field)
+    conditional_fields = (
+        "pose_status",
+        "ib_rmsd",
+        "epitope_rmsd",
+        "fnat",
+        *SECONDARY_VALIDATOR_FIELDS,
+    )
+    present_conditional = [
+        field
+        for field in conditional_fields
+        if any(row.get(field) not in (None, "") for row in rows)
+    ]
+    if present_conditional:
+        insert_at = fields.index("esmfold2_structure")
+        for offset, field in enumerate(present_conditional):
+            fields.insert(insert_at + offset, field)
     return fields
 
 
@@ -925,13 +1225,23 @@ def _score_analysis_row(
     row: dict[str, Any],
     *,
     config: AnalysisRankingConfig,
+    use_consensus_v2: bool = False,
 ) -> dict[str, Any]:
     result = dict(row)
     reasons: list[str] = []
-    resolved_mode = "consensus" if config.mode == "auto" else config.mode
+    resolved_mode = "consensus_v2" if use_consensus_v2 else (
+        "consensus" if config.mode == "auto" else config.mode
+    )
 
     if str(row.get("_validator_status") or "") != "completed":
         reasons.append("validator status is not completed")
+    pose_status = _normalized_pose_status(row.get("pose_status"))
+    if pose_status in REJECTING_POSE_STATUSES:
+        rejection_reason = _first_nonempty(row.get("rejection_reason"))
+        if rejection_reason is not None:
+            reasons.append(f"pose gate rejected ({pose_status}): {rejection_reason}")
+        else:
+            reasons.append(f"pose gate rejected ({pose_status})")
     if not _validation_task_passed(row):
         reasons.append("validator did not pass")
 
@@ -964,37 +1274,62 @@ def _score_analysis_row(
         elif validator_ipsae is not None:
             evaluator_score = math.sqrt(validator_iptm * validator_ipsae)
             metric_basis += "+validator_ipsae"
+    if use_consensus_v2:
+        metric_basis += "+interface_v1"
     if esm_iptm is not None and evaluator_score is not None:
         confidence_score = math.sqrt(esm_iptm * evaluator_score)
 
-    rmsd = _optional_float_value(
-        row.get("binder_ca_rmsd_after_target_alignment")
+    rmsd, rmsd_label = _effective_analysis_rmsd(
+        row,
+        use_consensus_v2=use_consensus_v2,
     )
-    if rmsd is not None and (not math.isfinite(rmsd) or rmsd < 0):
-        rmsd = None
     rmsd_required = (
         config.max_binder_rmsd_angstrom is not None or config.rmsd_weight > 0
     )
     rmsd_pass: bool | None = None
     if rmsd is None:
         if rmsd_required:
-            reasons.append("missing binder CA RMSD after target alignment")
+            reasons.append(
+                f"missing {rmsd_label}"
+                if use_consensus_v2
+                else "missing binder CA RMSD after target alignment"
+            )
     elif config.max_binder_rmsd_angstrom is None:
         rmsd_pass = True
     else:
         rmsd_pass = rmsd <= config.max_binder_rmsd_angstrom
         if not rmsd_pass:
             reasons.append(
-                f"binder CA RMSD {rmsd:.3f} exceeds "
+                f"{rmsd_label} {rmsd:.3f} exceeds "
                 f"{config.max_binder_rmsd_angstrom:.3f} angstrom"
             )
 
     agreement_score: float | None = None
-    if rmsd is not None:
-        agreement_scale = (
-            config.max_binder_rmsd_angstrom
-            or DEFAULT_ANALYSIS_MAX_BINDER_RMSD_ANGSTROM
+    agreement_scale = (
+        config.max_binder_rmsd_angstrom
+        or DEFAULT_ANALYSIS_MAX_BINDER_RMSD_ANGSTROM
+    )
+    if use_consensus_v2:
+        agreement_terms: list[float] = []
+        if rmsd is not None:
+            agreement_terms.append(
+                math.exp(-0.5 * (rmsd / agreement_scale) ** 2)
+            )
+        epitope_rmsd = _optional_nonnegative_finite_float(
+            row.get("epitope_rmsd")
         )
+        if epitope_rmsd is not None:
+            agreement_terms.append(
+                math.exp(-0.5 * (epitope_rmsd / agreement_scale) ** 2)
+            )
+        fnat = _optional_unit_interval_float(row.get("fnat"))
+        if fnat is not None:
+            agreement_terms.append(fnat)
+        if agreement_terms:
+            agreement_score = math.prod(agreement_terms) ** (
+                1.0 / len(agreement_terms)
+            )
+    elif rmsd is not None:
         agreement_score = math.exp(-0.5 * (rmsd / agreement_scale) ** 2)
 
     final_score: float | None = None
@@ -1084,13 +1419,15 @@ def _combined_ranking_sort_key(
 ) -> tuple[int, int, int, float, float, float, float, int, str]:
     status_order = _validation_status_order(row.get("_validator_status"))
     eligible_order = 0 if _optional_bool_value(row.get("ranking_eligible")) else 1
-    pass_order = 0 if _optional_bool_value(row.get("validator_passed")) else 1
+    pass_order = 0 if _validation_task_passed(row) else 1
+    use_v2 = str(row.get("ranking_mode") or "") == "consensus_v2"
+    rmsd, _ = _effective_analysis_rmsd(row, use_consensus_v2=use_v2)
     return (
         status_order,
         eligible_order,
         pass_order,
         _descending(row.get("final_score")),
-        _ascending(row.get("binder_ca_rmsd_after_target_alignment")),
+        _ascending(rmsd),
         _descending(row.get("evaluator_score")),
         _descending(row.get("esm_iptm")),
         _optional_int_value(row.get("selection_rank")) or 10**9,
@@ -1368,11 +1705,68 @@ def _analysis_summary(
     validator_counts = Counter(
         str(row.get("validator_model") or "unknown") for row in diagnostic_rows
     )
-    passing_count = sum(
-        1
+    secondary_counts = Counter(
+        str(row.get("secondary_validator_model"))
         for row in diagnostic_rows
-        if _optional_bool_value(row.get("validator_passed"))
+        if row.get("secondary_validator_model") not in (None, "")
     )
+    passing_count = sum(
+        1 for row in diagnostic_rows if _validation_task_passed(row)
+    )
+    is_consensus_v2 = any(
+        str(row.get("ranking_mode") or "") == "consensus_v2"
+        for row in diagnostic_rows
+    ) or ranking_config.mode == "consensus_v2"
+    resolved_mode = (
+        "consensus_v2"
+        if is_consensus_v2
+        else ("consensus" if ranking_config.mode == "auto" else ranking_config.mode)
+    )
+    ranking_block: dict[str, Any] = {
+        "mode": resolved_mode,
+        "configured_mode": ranking_config.mode,
+        "max_binder_rmsd_angstrom": ranking_config.max_binder_rmsd_angstrom,
+        "agreement_scale_angstrom": (
+            ranking_config.max_binder_rmsd_angstrom
+            or DEFAULT_ANALYSIS_MAX_BINDER_RMSD_ANGSTROM
+        ),
+        "rmsd_weight": ranking_config.rmsd_weight,
+        "confidence_formula": (
+            "esmfold2_iptm^0.50 * validator_iptm^0.25 * "
+            "validator_ipsae^0.25"
+        ),
+        "agreement_formula": (
+            "geometric_mean(exp(-0.5 * (ib_rmsd / agreement_scale_angstrom)^2), "
+            "exp(-0.5 * (epitope_rmsd / agreement_scale_angstrom)^2), fnat)"
+            if is_consensus_v2
+            else (
+                "exp(-0.5 * (binder_ca_rmsd_after_target_alignment / "
+                "agreement_scale_angstrom)^2)"
+            )
+        ),
+        "final_formula": (
+            "confidence_score^(1-rmsd_weight) * "
+            "agreement_score^rmsd_weight"
+        ),
+        "sort_order": [
+            "completed validator status first",
+            "ranking_eligible desc",
+            "validator_passed desc",
+            "final_score desc",
+            (
+                "ib_rmsd/binder_ca_rmsd_after_target_alignment asc"
+                if is_consensus_v2
+                else "binder_ca_rmsd_after_target_alignment asc"
+            ),
+            "evaluator_score desc",
+            "esm_iptm desc",
+        ],
+        "validator_models": dict(sorted(validator_counts.items())),
+    }
+    if secondary_counts:
+        ranking_block["secondary_validator_models"] = dict(
+            sorted(secondary_counts.items())
+        )
     return {
         "campaign": _campaign_metadata(root),
         "generated_at": _utc_now_text(),
@@ -1394,42 +1788,7 @@ def _analysis_summary(
         },
         "pose_agreement": _pose_agreement_summary(diagnostic_rows),
         "warnings": plot_warnings,
-        "ranking": {
-            "mode": (
-                "consensus" if ranking_config.mode == "auto" else ranking_config.mode
-            ),
-            "configured_mode": ranking_config.mode,
-            "max_binder_rmsd_angstrom": (
-                ranking_config.max_binder_rmsd_angstrom
-            ),
-            "agreement_scale_angstrom": (
-                ranking_config.max_binder_rmsd_angstrom
-                or DEFAULT_ANALYSIS_MAX_BINDER_RMSD_ANGSTROM
-            ),
-            "rmsd_weight": ranking_config.rmsd_weight,
-            "confidence_formula": (
-                "esmfold2_iptm^0.50 * validator_iptm^0.25 * "
-                "validator_ipsae^0.25"
-            ),
-            "agreement_formula": (
-                "exp(-0.5 * (binder_ca_rmsd_after_target_alignment / "
-                "agreement_scale_angstrom)^2)"
-            ),
-            "final_formula": (
-                "confidence_score^(1-rmsd_weight) * "
-                "agreement_score^rmsd_weight"
-            ),
-            "sort_order": [
-                "completed validator status first",
-                "ranking_eligible desc",
-                "validator_passed desc",
-                "final_score desc",
-                "binder_ca_rmsd_after_target_alignment asc",
-                "evaluator_score desc",
-                "esm_iptm desc",
-            ],
-            "validator_models": dict(sorted(validator_counts.items())),
-        },
+        "ranking": ranking_block,
         "top_designs": _top_analysis_summaries(ranked_rows),
     }
 
@@ -1455,6 +1814,20 @@ def _top_analysis_summaries(rows: list[dict[str, Any]], limit: int = 10) -> list
             "validator_ipsae": _optional_float_value(row.get("validator_ipsae")),
             "binder_ca_rmsd_after_target_alignment": _optional_float_value(
                 row.get("binder_ca_rmsd_after_target_alignment")
+            ),
+            "pose_status": row.get("pose_status"),
+            "ib_rmsd": _optional_float_value(row.get("ib_rmsd")),
+            "epitope_rmsd": _optional_float_value(row.get("epitope_rmsd")),
+            "fnat": _optional_float_value(row.get("fnat")),
+            "secondary_validator_model": row.get("secondary_validator_model"),
+            "secondary_validator_iptm": _optional_float_value(
+                row.get("secondary_validator_iptm")
+            ),
+            "secondary_validator_ipsae": _optional_float_value(
+                row.get("secondary_validator_ipsae")
+            ),
+            "secondary_validator_passed": _optional_bool_value(
+                row.get("secondary_validator_passed")
             ),
             "validated_structure_path": row.get("validated_structure_path"),
         }
@@ -1512,6 +1885,57 @@ def _scoped_validation_report_issues(
     return scoped
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _pose_column_selects(conn: sqlite3.Connection, table: str, alias: str, prefix: str) -> tuple[str, str]:
+    cols = _table_columns(conn, table)
+    return (
+        f"{alias}.pose_status AS {prefix}_pose_status" if "pose_status" in cols else f"NULL AS {prefix}_pose_status",
+        f"{alias}.rejection_reason AS {prefix}_rejection_reason"
+        if "rejection_reason" in cols
+        else f"NULL AS {prefix}_rejection_reason",
+    )
+
+
+def _mol1_pose_fields(
+    pose_col: Any,
+    rejection_col: Any,
+    metrics: dict[str, Any],
+    *,
+    structure_status: Any = None,
+) -> dict[str, Any]:
+    pose_status = _first_nonempty(pose_col, metrics.get("pose_status"))
+    validator_passed = (
+        False
+        if _normalized_pose_status(pose_status) in REJECTING_POSE_STATUSES
+        else metrics.get("validation_passed")
+    )
+    return {
+        "validator_passed": validator_passed,
+        "pass_reason": metrics.get("pass_reason"),
+        "fail_reason": metrics.get("fail_reason"),
+        "pose_schema": metrics.get("pose_schema"),
+        "pose_status": pose_status,
+        "rejection_reason": _extract_rejection_reason(
+            rejection_col,
+            metrics,
+            pose_status=pose_status,
+            validation_passed=validator_passed,
+            structure_status=structure_status,
+        ),
+        "ib_rmsd": metrics.get("ib_rmsd"),
+        "epitope_rmsd": metrics.get("epitope_rmsd"),
+        "fnat": metrics.get("fnat"),
+        "global_binder_rmsd": metrics.get("global_binder_rmsd"),
+        "validation_iptm_source": metrics.get("validation_iptm_source"),
+        "validation_best_iptm": metrics.get("validation_best_iptm"),
+        "samples_parsed": metrics.get("samples_parsed"),
+        "sample_pose_pass_fraction": metrics.get("sample_pose_pass_fraction"),
+    }
+
+
 def _validation_task_rows(root: Path) -> list[dict[str, Any]]:
     db_path = root / "campaign.sqlite"
     if not db_path.exists():
@@ -1519,8 +1943,11 @@ def _validation_task_rows(root: Path) -> list[dict[str, Any]]:
 
     conn = connect_database(db_path)
     try:
+        pose_status_expr, rejection_reason_expr = _pose_column_selects(
+            conn, "validation_tasks", "vt", "validation"
+        )
         rows = conn.execute(
-            """
+            f"""
             WITH source_critic AS (
                 SELECT cm.*
                 FROM critic_metrics AS cm
@@ -1547,8 +1974,12 @@ def _validation_task_rows(root: Path) -> list[dict[str, Any]]:
                 vt.ptm AS validation_ptm,
                 vt.ranking_score AS validation_ranking_score,
                 vt.hotspot_satisfaction AS validation_hotspot_satisfaction,
+                {pose_status_expr},
+                {rejection_reason_expr},
                 vt.runtime_seconds AS validation_runtime_seconds,
                 vt.error_message AS validation_error_message,
+                vt.rowid AS validation_rowid,
+                vt.created_at AS validation_created_at,
                 vt.completed_at AS validation_completed_at,
                 c.designed_sequence,
                 c.binder_chain_id,
@@ -1689,13 +2120,17 @@ def _validation_task_row(row: sqlite3.Row, *, root: Path) -> dict[str, Any]:
         ),
         "structure_count": validation_metrics.get("structure_count"),
         "best_structure_id": validation_metrics.get("best_structure_id"),
-        "validator_passed": validation_metrics.get("validation_passed"),
-        "pass_reason": validation_metrics.get("pass_reason"),
-        "fail_reason": validation_metrics.get("fail_reason"),
+        **_mol1_pose_fields(
+            row["validation_pose_status"],
+            row["validation_rejection_reason"],
+            validation_metrics,
+        ),
         "error_message": row["validation_error_message"],
         "completed_at": row["validation_completed_at"],
         "validator_runtime_seconds": row["validation_runtime_seconds"],
         "_validator_status": row["validation_status"],
+        "_created_at": row["validation_created_at"],
+        "_rowid": row["validation_rowid"],
     }
     result.update(
         _pose_agreement_metrics(
@@ -1716,8 +2151,11 @@ def _validation_structure_rows(root: Path) -> list[dict[str, Any]]:
 
     conn = connect_database(db_path)
     try:
+        pose_status_expr, rejection_reason_expr = _pose_column_selects(
+            conn, "validation_structures", "vs", "structure"
+        )
         rows = conn.execute(
-            """
+            f"""
             WITH source_critic AS (
                 SELECT cm.*
                 FROM critic_metrics AS cm
@@ -1745,6 +2183,8 @@ def _validation_structure_rows(root: Path) -> list[dict[str, Any]]:
                 vs.ptm,
                 vs.ranking_score,
                 vs.hotspot_satisfaction,
+                {pose_status_expr},
+                {rejection_reason_expr},
                 vs.created_at,
                 vt.validation_config_hash,
                 vt.selection_rank,
@@ -1843,9 +2283,12 @@ def _validation_structure_row(row: sqlite3.Row, *, root: Path) -> dict[str, Any]
         "validator_metric_scope": metrics.get("validation_metric_scope"),
         "validator_hotspot_pass": _hotspot_pass(validation_hotspot),
         "validator_hotspot_distance_angstrom": _validation_hotspot_distance(metrics),
-        "validator_passed": metrics.get("validation_passed"),
-        "pass_reason": metrics.get("pass_reason"),
-        "fail_reason": metrics.get("fail_reason"),
+        **_mol1_pose_fields(
+            row["structure_pose_status"],
+            row["structure_rejection_reason"],
+            metrics,
+            structure_status=row["structure_status"],
+        ),
         "created_at": row["created_at"],
     }
     result.update(
@@ -1923,6 +2366,19 @@ def _validation_summary(
         for issue in scoped_issues
         if issue.kind.startswith("missing_validation")
     ]
+    sorted_models = dict(sorted(models.items()))
+    pose_status_counts = Counter(
+        pose_status
+        for row in task_rows
+        if (pose_status := _normalized_pose_status(row.get("pose_status")))
+        is not None
+    )
+    pose_evaluated_count = sum(pose_status_counts.values())
+    pose_pass_rate = (
+        pose_status_counts.get("ok", 0) / pose_evaluated_count
+        if pose_evaluated_count > 0
+        else None
+    )
 
     return {
         "campaign": _campaign_metadata(root),
@@ -1953,7 +2409,8 @@ def _validation_summary(
             ),
         },
         "validation": {
-            "models": dict(sorted(models.items())),
+            "models": sorted_models,
+            "validator_models": sorted_models,
             "config_hashes": dict(sorted(config_hashes.items())),
             "completed_task_pass_count": sum(
                 1
@@ -1961,6 +2418,8 @@ def _validation_summary(
                 if row.get("_validator_status") == "completed"
                 and _validation_task_passed(row)
             ),
+            "pose_status_counts": dict(sorted(pose_status_counts.items())),
+            "pose_pass_rate": pose_pass_rate,
             "scoped_metric_note": (
                 "validator_iptm and validator_ipsae are binder/VHH/scFv-to-target "
                 "scoped metrics, not global complex metrics"
@@ -2006,6 +2465,15 @@ def _top_validation_summaries(
             "binder_ca_rmsd_after_target_alignment": _optional_float_value(
                 row.get("binder_ca_rmsd_after_target_alignment")
             ),
+            "pose_status": row.get("pose_status"),
+            "rejection_reason": row.get("rejection_reason"),
+            "ib_rmsd": _optional_float_value(row.get("ib_rmsd")),
+            "epitope_rmsd": _optional_float_value(row.get("epitope_rmsd")),
+            "fnat": _optional_float_value(row.get("fnat")),
+            "global_binder_rmsd": _optional_float_value(
+                row.get("global_binder_rmsd")
+            ),
+            "validation_iptm_source": row.get("validation_iptm_source"),
             "pass_reason": row.get("pass_reason"),
             "fail_reason": row.get("fail_reason"),
         }
@@ -2042,6 +2510,8 @@ def _validation_hotspot_distance(metrics: dict[str, Any]) -> Any:
 
 
 def _validation_task_passed(row: dict[str, Any]) -> bool:
+    if _normalized_pose_status(row.get("pose_status")) in REJECTING_POSE_STATUSES:
+        return False
     value = _optional_bool_value(row.get("validator_passed"))
     if value is not None:
         return value

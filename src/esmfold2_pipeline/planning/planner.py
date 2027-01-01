@@ -150,6 +150,8 @@ def _existing_campaign_config_hashes(campaign_dir: Path) -> tuple[str, ...] | No
 
 
 _VALIDATION_PATH_KEYS = {
+    "cf_af3_bin",
+    "cf_af3_binary",
     "checkpoint_dir",
     "msa_cache_root",
     "protenix_checkpoint_dir",
@@ -158,6 +160,7 @@ _VALIDATION_PATH_KEYS = {
     "scratch_root",
     "target_msa_dir",
     "target_msa_map_csv",
+    "weights_dir",
 }
 
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +13,15 @@ from esmfold2_pipeline.db import CampaignStore, connect_database
 from esmfold2_pipeline.esm_adapter import DesignCandidateArtifact
 from esmfold2_pipeline.execution import run_campaign
 from esmfold2_pipeline.planning import plan_campaign
-from esmfold2_pipeline.validation import ValidationPlanConfig, plan_validation_tasks
+from esmfold2_pipeline.validation import (
+    DEFAULT_VALIDATE_MODEL,
+    MOL1_VALIDATE_MODEL,
+    PROTENIX_VALIDATE_MODEL,
+    ValidationPlanConfig,
+    is_mol1_model,
+    is_protenix_model,
+    plan_validation_tasks,
+)
 
 
 class ValidationPlanningTest(unittest.TestCase):
@@ -23,12 +33,14 @@ class ValidationPlanningTest(unittest.TestCase):
             checkpoint.write_bytes(b"checkpoint")
 
             initial_hash = ValidationPlanConfig(
+                model_name="protenix-v2",
                 checkpoint_dir=checkpoint_dir,
             ).validation_config_hash
 
             checkpoint.touch()
             checkpoint_dir.touch()
             touched_hash = ValidationPlanConfig(
+                model_name="protenix-v2",
                 checkpoint_dir=checkpoint_dir,
             ).validation_config_hash
             self.assertEqual(initial_hash, touched_hash)
@@ -39,12 +51,14 @@ class ValidationPlanningTest(unittest.TestCase):
             checkpoint = checkpoint_dir / "protenix-v2.pt"
             checkpoint.write_bytes(b"checkpoint")
             recreated_hash = ValidationPlanConfig(
+                model_name="protenix-v2",
                 checkpoint_dir=checkpoint_dir,
             ).validation_config_hash
             self.assertEqual(initial_hash, recreated_hash)
 
             checkpoint.write_bytes(b"CHECKPOINT")
             changed_hash = ValidationPlanConfig(
+                model_name="protenix-v2",
                 checkpoint_dir=checkpoint_dir,
             ).validation_config_hash
             self.assertNotEqual(initial_hash, changed_hash)
@@ -215,11 +229,11 @@ class ValidationPlanningTest(unittest.TestCase):
 
             first = plan_validation_tasks(
                 campaign_dir,
-                config=ValidationPlanConfig(n_sample=1),
+                config=ValidationPlanConfig(model_name="protenix-v2", n_sample=1),
             )
             second = plan_validation_tasks(
                 campaign_dir,
-                config=ValidationPlanConfig(n_sample=2),
+                config=ValidationPlanConfig(model_name="protenix-v2", n_sample=2),
             )
 
             self.assertEqual(first.created_count, 1)
@@ -342,6 +356,50 @@ class ValidationPlanningTest(unittest.TestCase):
                 ),
             )
             self.assertEqual(target_msa_only.created_count, 1)
+
+    def test_mol1_default_hashing_coexistence_and_env_weight_tracking(self) -> None:
+        self.assertEqual((DEFAULT_VALIDATE_MODEL, MOL1_VALIDATE_MODEL, PROTENIX_VALIDATE_MODEL), ("mol-1", "mol-1", "protenix-v2"))
+        self.assertTrue(is_mol1_model("mol-1-fp16") and not is_mol1_model("protenix-v2") and is_protenix_model("protenix-v2"))
+
+        base = ValidationPlanConfig()
+        self.assertEqual(base.validation_config_payload()["schema"], "mol1_validation_v1")
+        for kw in (dict(mol1_samples=2), dict(mol1_recycles=10), dict(mol1_no_fp8=True), dict(pose_gate_enabled=False), dict(max_ib_rmsd=3.0), dict(min_fnat=0.6), dict(use_msa=True), dict(use_template="false")):
+            self.assertNotEqual(base.validation_config_hash, ValidationPlanConfig(**kw).validation_config_hash)
+        for bad in (dict(mol1_samples=0), dict(mol1_recycles=-1), dict(max_ib_rmsd=0.0), dict(min_fnat=1.2), dict(mol1_memory_gb=0)):
+            with self.assertRaises(ValueError):
+                ValidationPlanConfig(**bad)
+
+        # Legacy Protenix v2 hash is unaffected by Mol-1-only knobs.
+        px = ValidationPlanConfig(model_name="protenix-v2")
+        self.assertEqual(px.validation_config_payload()["schema"], "protenix_validation_v2")
+        self.assertEqual(px.validation_config_hash, ValidationPlanConfig(model_name="protenix-v2", mol1_samples=9, pose_gate_enabled=False).validation_config_hash)
+
+        # Mol-1 allows scFv without template and coexists with Protenix.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.assertEqual(plan_validation_tasks(_run_fake_campaign(Path(tmpdir), num_designs=1, binder_scaffold="scfv")).created_count, 1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cdir = _run_fake_campaign(Path(tmpdir), num_designs=1, binder_scaffold="scfv", framework="anifrolumab_framework_vhvl", framework_source="builtin")
+            self.assertEqual((plan_validation_tasks(cdir).created_count, plan_validation_tasks(cdir, config=ValidationPlanConfig(model_name="protenix-v2")).created_count), (1, 1))
+            self.assertEqual(sorted(r["model_name"] for r in _validation_rows(cdir)), ["mol-1", "protenix-v2"])
+
+        # Mol-1 hash tracks CF_AF3_BIN and nested weights blob updates.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            bin_a, bin_b = root / "a" / "cf-af3", root / "b" / "cf-af3"
+            for p, content in ((bin_a, b"#!/bin/sh\n#a\n"), (bin_b, b"#!/bin/sh\n#b\n")):
+                p.parent.mkdir(parents=True); p.write_bytes(content); p.chmod(p.stat().st_mode | stat.S_IXUSR)
+            wroot = root / "weights"
+            wblob = wroot / "af3am-mol1" / "mol1.int8.bin.zst"
+            wblob.parent.mkdir(parents=True); wblob.write_bytes(b"w1")
+            with patch.dict(os.environ, {"CF_AF3_BIN": str(bin_a), "LOCALFOLD_WEIGHTS_DIR": str(wroot)}, clear=False):
+                h_a = ValidationPlanConfig(model_name="mol-1").validation_config_hash
+            with patch.dict(os.environ, {"CF_AF3_BIN": str(bin_b), "LOCALFOLD_WEIGHTS_DIR": str(wroot)}, clear=False):
+                h_b = ValidationPlanConfig(model_name="mol-1").validation_config_hash
+            wblob.write_bytes(b"w2")
+            with patch.dict(os.environ, {"CF_AF3_BIN": str(bin_a), "LOCALFOLD_WEIGHTS_DIR": str(wroot)}, clear=False):
+                h_w2 = ValidationPlanConfig(model_name="mol-1").validation_config_hash
+            self.assertNotEqual(h_a, h_b)
+            self.assertNotEqual(h_a, h_w2)
 
 
 def _run_fake_campaign(

@@ -1,4 +1,4 @@
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 
 CREATE TABLE IF NOT EXISTS campaign (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS candidates (
     ),
     sequence_path TEXT,
     design_metrics_json TEXT NOT NULL DEFAULT '{}',
+    trajectory_id TEXT,
+    parent_candidate_id TEXT,
+    harvest_source TEXT,
+    harvest_step INTEGER,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     started_at TEXT,
     completed_at TEXT,
@@ -82,6 +86,8 @@ CREATE TABLE IF NOT EXISTS critic_metrics (
     plddt REAL,
     distogram_iptm_proxy REAL,
     hotspot_satisfaction REAL,
+    pose_status TEXT,
+    rejection_reason TEXT,
     runtime_seconds REAL CHECK (runtime_seconds IS NULL OR runtime_seconds >= 0),
     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -127,6 +133,8 @@ CREATE TABLE IF NOT EXISTS validation_tasks (
     ptm REAL,
     ranking_score REAL,
     hotspot_satisfaction REAL,
+    pose_status TEXT,
+    rejection_reason TEXT,
     runtime_seconds REAL CHECK (runtime_seconds IS NULL OR runtime_seconds >= 0),
     error_message TEXT,
     UNIQUE(candidate_id, model_name, validation_config_hash)
@@ -156,6 +164,8 @@ CREATE TABLE IF NOT EXISTS validation_structures (
     ptm REAL,
     ranking_score REAL,
     hotspot_satisfaction REAL,
+    pose_status TEXT,
+    rejection_reason TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     PRIMARY KEY (validation_id, structure_id)
 );

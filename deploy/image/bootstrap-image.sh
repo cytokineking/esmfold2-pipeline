@@ -14,6 +14,11 @@ MINIMUM_ROOT_GB="${ESMFOLD2_IMAGE_MIN_ROOT_GB:-}"
 CUDA_VERSION="${ESMFOLD2_IMAGE_CUDA_VERSION:-12.8}"
 PRELOAD_MODELS_RAW="${ESMFOLD2_PRELOAD_MODELS:-fast}"
 CLEAN_USER_CACHES="${ESMFOLD2_IMAGE_CLEAN_USER_CACHES:-0}"
+INSTALL_PROTENIX="${ESMFOLD2_IMAGE_INSTALL_PROTENIX:-0}"
+INSTALL_MOL1="${ESMFOLD2_IMAGE_INSTALL_MOL1:-1}"
+MOL1_WEIGHTS_DIR="${ESMFOLD2_MOL1_WEIGHTS_DIR:-${PREFIX}/localfold}"
+MOL1_CUDA_ARCHS="${ESMFOLD2_MOL1_CUDA_ARCHS:-}"
+ARIAX_FORMERS_SOURCE="${ESMFOLD2_ARIAX_FORMERS_SOURCE:-}"
 
 for disk_value in DECLARED_DISK_GB MINIMUM_ROOT_GB; do
   if [[ -n "${!disk_value}" && ! "${!disk_value}" =~ ^[0-9]+$ ]]; then
@@ -25,10 +30,12 @@ if [[ -z "${PRELOAD_MODELS_RAW//[[:space:],]/}" ]]; then
   echo "ESMFOLD2_PRELOAD_MODELS must select at least one model" >&2
   exit 2
 fi
-if [[ "${CLEAN_USER_CACHES}" != 0 && "${CLEAN_USER_CACHES}" != 1 ]]; then
-  echo "ESMFOLD2_IMAGE_CLEAN_USER_CACHES must be 0 or 1" >&2
-  exit 2
-fi
+for bool_name in CLEAN_USER_CACHES INSTALL_PROTENIX INSTALL_MOL1; do
+  if [[ "${!bool_name}" != 0 && "${!bool_name}" != 1 ]]; then
+    echo "${bool_name} must be 0 or 1" >&2
+    exit 2
+  fi
+done
 
 case "${CUDA_VERSION}" in
   12.8)
@@ -38,6 +45,7 @@ case "${CUDA_VERSION}" in
     EXPECTED_TORCH_BACKEND="cu128"
     EXPECTED_ACCELERATOR_BACKEND="cu12"
     CUDA_ARCH_TARGETS_JSON='["sm_70","sm_80","sm_86","sm_89","sm_90","sm_100","sm_120"]'
+    DEFAULT_MOL1_CUDA_ARCHS="70 80 86 89 90 100 120"
     MINIMUM_DRIVER_MAJOR=570
     ;;
   13.0)
@@ -48,6 +56,7 @@ case "${CUDA_VERSION}" in
     EXPECTED_ACCELERATOR_BACKEND="cu13"
     # CUDA 13 removes offline compilation support for pre-Ampere targets.
     CUDA_ARCH_TARGETS_JSON='["sm_80","sm_86","sm_89","sm_90","sm_100","sm_120"]'
+    DEFAULT_MOL1_CUDA_ARCHS="80 86 89 90 100 120"
     MINIMUM_DRIVER_MAJOR=580
     ;;
   *)
@@ -55,6 +64,9 @@ case "${CUDA_VERSION}" in
     exit 2
     ;;
 esac
+if [[ -z "${MOL1_CUDA_ARCHS}" ]]; then
+  MOL1_CUDA_ARCHS="${DEFAULT_MOL1_CUDA_ARCHS}"
+fi
 TORCH_BACKEND="${ESMFOLD2_TORCH_BACKEND:-${EXPECTED_TORCH_BACKEND}}"
 if [[ "${TORCH_BACKEND}" != "${EXPECTED_TORCH_BACKEND}" ]]; then
   echo "CUDA ${CUDA_VERSION} requires ESMFOLD2_TORCH_BACKEND=${EXPECTED_TORCH_BACKEND}" >&2
@@ -85,11 +97,17 @@ rm -rf \
   /root/.triton \
   /tmp/torch_extensions*
 
+APT_PACKAGES=(
+  ca-certificates curl git jq lsof pigz procps rclone sqlite3 tmux
+  unzip util-linux wget build-essential pkg-config rsync
+)
+if [[ "${INSTALL_PROTENIX}" -eq 1 ]]; then
+  APT_PACKAGES+=(hmmer)
+fi
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends \
-  ca-certificates curl git hmmer jq lsof pigz procps rclone sqlite3 tmux \
-  unzip util-linux wget build-essential pkg-config rsync
+apt-get install -y --no-install-recommends "${APT_PACKAGES[@]}"
 
 if [[ ! -r /etc/os-release ]]; then
   echo "cannot determine the Ubuntu release for the NVIDIA CUDA repository" >&2
@@ -149,10 +167,11 @@ find_cuda_toolkit_root() {
   return 1
 }
 
-# Protenix JIT-compiles fused CUDA extensions, so selecting a compiler from a
-# different CUDA major than the Torch environments silently creates an
-# incompatible libcudart dependency. Install the selected official compiler
-# and development toolkit when the base image does not already expose it.
+# Protenix JIT-compiles fused CUDA extensions (and cf-af3 compiles CUDA
+# kernels), so selecting a compiler from a different CUDA major than the Torch
+# environments silently creates an incompatible libcudart dependency. Install
+# the selected official compiler and development toolkit when the base image
+# does not already expose it.
 if ! CUDA_TOOLKIT_ROOT="$(find_cuda_toolkit_root)"; then
   cuda_keyring=/tmp/cuda-keyring.deb
   curl --fail --silent --show-error --location --retry 3 \
@@ -210,15 +229,32 @@ fi
 git -C "${CHECKOUT}" checkout --detach "${REF}"
 
 cd "${CHECKOUT}"
-# Recreate both environments so an existing image cannot retain a compiled
+# Recreate environments so an existing image cannot retain a compiled
 # extension or package from an older CUDA/Python contract.
 rm -rf "${CHECKOUT}/.venv" "${PREFIX}/protenix-venv"
+
+install_args=(
+  --prefix "${PREFIX}"
+  --preload-models "${PRELOAD_MODELS_RAW}"
+)
+if [[ -n "${ARIAX_FORMERS_SOURCE}" ]]; then
+  install_args+=(--ariax-formers-source "${ARIAX_FORMERS_SOURCE}")
+fi
+if [[ "${INSTALL_MOL1}" -eq 1 ]]; then
+  install_args+=(--mol1-weights-dir "${MOL1_WEIGHTS_DIR}" --mol1-archs "${MOL1_CUDA_ARCHS}")
+else
+  install_args+=(--no-mol1)
+fi
+if [[ "${INSTALL_PROTENIX}" -eq 1 ]]; then
+  install_args+=(--with-protenix)
+fi
+
 UV_VENV_CLEAR=1 \
 ESMFOLD2_INSTALL_PREFIX="${PREFIX}" \
 ESMFOLD2_TORCH_BACKEND="${TORCH_BACKEND}" \
-./install.sh \
-  --prefix "${PREFIX}" \
-  --preload-models "${PRELOAD_MODELS_RAW}"
+ESMFOLD2_INSTALL_MOL1="${INSTALL_MOL1}" \
+ESMFOLD2_INSTALL_PROTENIX="${INSTALL_PROTENIX}" \
+./install.sh "${install_args[@]}"
 
 # ESMFold2 loads the Chemical Component Dictionary lazily during its first
 # structure-producing GPU call. Cache that immutable runtime asset while the
@@ -249,42 +285,59 @@ chmod 644 /etc/profile.d/esmfold2-pipeline.sh
 
 source "${PREFIX}/env.sh"
 "${CHECKOUT}/.venv/bin/esmfold2-pipeline" check-env --esm-repo "${ESM_REPO}"
-"${CHECKOUT}/.venv/bin/esmfold2-pipeline" check-protenix \
-  --protenix-python "${PROTENIX_PYTHON}" \
-  --protenix-checkpoint-dir "${PROTENIX_CHECKPOINT_DIR}"
+if [[ "${INSTALL_MOL1}" -eq 1 ]]; then
+  "${CHECKOUT}/.venv/bin/esmfold2-pipeline" check-mol1
+fi
+if [[ "${INSTALL_PROTENIX}" -eq 1 ]]; then
+  "${CHECKOUT}/.venv/bin/esmfold2-pipeline" check-protenix \
+    --protenix-python "${PROTENIX_PYTHON}" \
+    --protenix-checkpoint-dir "${PROTENIX_CHECKPOINT_DIR}"
+fi
 
 pipeline_commit="$(git -C "${CHECKOUT}" rev-parse HEAD)"
 esm_commit="$(git -C "${ESM_REPO}" rev-parse HEAD)"
-checkpoint_sha="$(sha256sum "${PROTENIX_CHECKPOINT_DIR}/protenix-v2.pt" | awk '{print $1}')"
 cuda_driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)"
 cuda_runtime="$("${CHECKOUT}/.venv/bin/python" -c 'import torch; print(torch.version.cuda or "unknown")')"
-protenix_cuda_runtime="$("${PROTENIX_PYTHON}" -c 'import torch; print(torch.version.cuda or "unknown")')"
 cuequivariance_version="$("${CHECKOUT}/.venv/bin/python" -c 'import importlib.metadata; print(importlib.metadata.version("cuequivariance"))')"
-protenix_cuequivariance_version="$("${PROTENIX_PYTHON}" -c 'import importlib.metadata; print(importlib.metadata.version("cuequivariance"))')"
-test "${cuequivariance_version}" = "${protenix_cuequivariance_version}"
-cuda_compiler="$(nvcc --version | sed -n 's/.*release \([0-9][0-9.]*\).*/\1/p' | tail -1)"
-created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+ariax_formers_version="$("${CHECKOUT}/.venv/bin/python" - <<'PY'
+import importlib.metadata
+try:
+    print(importlib.metadata.version("ariax-formers"))
+except importlib.metadata.PackageNotFoundError:
+    print("absent")
+PY
+)"
 
-# Record a sanitized SBOM. Package names and versions are retained, while
-# editable paths and source URLs are deliberately omitted. The independently
-# recorded Git revisions provide exact provenance for the three source trees.
-pipeline_packages_tmp="$(mktemp /tmp/esmfold2-pipeline-packages.XXXXXX)"
-protenix_packages_tmp="$(mktemp /tmp/esmfold2-protenix-packages.XXXXXX)"
-os_packages_tmp="$(mktemp /tmp/esmfold2-os-packages.XXXXXX)"
-sbom_tmp="$(mktemp /tmp/esmfold2-sbom.XXXXXX)"
-model_manifest_tmp="$(mktemp /tmp/esmfold2-models.XXXXXX)"
-trap 'rm -f "${pipeline_packages_tmp:-}" "${protenix_packages_tmp:-}" "${os_packages_tmp:-}" "${sbom_tmp:-}" "${model_manifest_tmp:-}"' EXIT
+mol1_weights_sha=""
+cf_af3_sha=""
+if [[ "${INSTALL_MOL1}" -eq 1 ]]; then
+  mol1_weights_file=""
+  for candidate in \
+    "${LOCALFOLD_WEIGHTS_DIR}/mol1.int8.bin.zst" \
+    "${LOCALFOLD_WEIGHTS_DIR}/af3am-mol1/mol1.int8.bin.zst"
+  do
+    if [[ -f "${candidate}" ]]; then
+      mol1_weights_file="${candidate}"
+      break
+    fi
+  done
+  test -n "${mol1_weights_file}"
+  mol1_weights_sha="$(sha256sum "${mol1_weights_file}" | awk '{print $1}')"
+  resolved_cf_af3="$(readlink -f "${CF_AF3_BIN}")"
+  test -x "${resolved_cf_af3}"
+  cf_af3_sha="$(sha256sum "${resolved_cf_af3}" | awk '{print $1}')"
+fi
 
-uv pip list --python "${CHECKOUT}/.venv/bin/python" --format json 2>/dev/null \
-  | jq 'map({name,version}) | sort_by(.name)' > "${pipeline_packages_tmp}"
-uv pip list --python "${PROTENIX_PYTHON}" --format json 2>/dev/null \
-  | jq 'map({name,version}) | sort_by(.name)' > "${protenix_packages_tmp}"
-dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort > "${os_packages_tmp}"
-
-pipeline_packages_sha="$(sha256sum "${pipeline_packages_tmp}" | awk '{print $1}')"
-protenix_packages_sha="$(sha256sum "${protenix_packages_tmp}" | awk '{print $1}')"
-os_packages_sha="$(sha256sum "${os_packages_tmp}" | awk '{print $1}')"
-protenix_revision="$("${PROTENIX_PYTHON}" - <<'PY'
+checkpoint_sha=""
+protenix_cuda_runtime=""
+protenix_cuequivariance_version=""
+protenix_revision=""
+if [[ "${INSTALL_PROTENIX}" -eq 1 ]]; then
+  checkpoint_sha="$(sha256sum "${PROTENIX_CHECKPOINT_DIR}/protenix-v2.pt" | awk '{print $1}')"
+  protenix_cuda_runtime="$("${PROTENIX_PYTHON}" -c 'import torch; print(torch.version.cuda or "unknown")')"
+  protenix_cuequivariance_version="$("${PROTENIX_PYTHON}" -c 'import importlib.metadata; print(importlib.metadata.version("cuequivariance"))')"
+  test "${cuequivariance_version}" = "${protenix_cuequivariance_version}"
+  protenix_revision="$("${PROTENIX_PYTHON}" - <<'PY'
 import importlib.metadata
 import json
 
@@ -295,19 +348,57 @@ revision = (payload.get("vcs_info") or {}).get("commit_id")
 print(revision or f"package:{distribution.version}")
 PY
 )"
+fi
+cuda_compiler="$(nvcc --version | sed -n 's/.*release \([0-9][0-9.]*\).*/\1/p' | tail -1)"
+created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-jq -n \
-  --arg created_at "${created_at}" \
-  --arg pipeline_commit "${pipeline_commit}" \
-  --arg esm_commit "${esm_commit}" \
-  --arg protenix_revision "${protenix_revision}" \
-  --arg pipeline_packages_sha256 "${pipeline_packages_sha}" \
-  --arg protenix_packages_sha256 "${protenix_packages_sha}" \
-  --arg os_packages_sha256 "${os_packages_sha}" \
-  --slurpfile pipeline_packages "${pipeline_packages_tmp}" \
-  --slurpfile protenix_packages "${protenix_packages_tmp}" \
-  '{schema_version:1,created_at:$created_at,sources:{pipeline_commit:$pipeline_commit,esm_commit:$esm_commit,protenix_revision:$protenix_revision},inventories:{pipeline:{sha256:$pipeline_packages_sha256,packages:$pipeline_packages[0]},protenix:{sha256:$protenix_packages_sha256,packages:$protenix_packages[0]},operating_system:{sha256:$os_packages_sha256}}}' \
-  > "${sbom_tmp}"
+# Record a sanitized SBOM. Package names and versions are retained, while
+# editable paths and source URLs are deliberately omitted. The independently
+# recorded Git revisions provide exact provenance for the source trees.
+pipeline_packages_tmp="$(mktemp /tmp/esmfold2-pipeline-packages.XXXXXX)"
+protenix_packages_tmp="$(mktemp /tmp/esmfold2-protenix-packages.XXXXXX)"
+os_packages_tmp="$(mktemp /tmp/esmfold2-os-packages.XXXXXX)"
+sbom_tmp="$(mktemp /tmp/esmfold2-sbom.XXXXXX)"
+model_manifest_tmp="$(mktemp /tmp/esmfold2-models.XXXXXX)"
+trap 'rm -f "${pipeline_packages_tmp:-}" "${protenix_packages_tmp:-}" "${os_packages_tmp:-}" "${sbom_tmp:-}" "${model_manifest_tmp:-}"' EXIT
+
+uv pip list --python "${CHECKOUT}/.venv/bin/python" --format json 2>/dev/null \
+  | jq 'map({name,version}) | sort_by(.name)' > "${pipeline_packages_tmp}"
+dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort > "${os_packages_tmp}"
+pipeline_packages_sha="$(sha256sum "${pipeline_packages_tmp}" | awk '{print $1}')"
+os_packages_sha="$(sha256sum "${os_packages_tmp}" | awk '{print $1}')"
+
+if [[ "${INSTALL_PROTENIX}" -eq 1 ]]; then
+  uv pip list --python "${PROTENIX_PYTHON}" --format json 2>/dev/null \
+    | jq 'map({name,version}) | sort_by(.name)' > "${protenix_packages_tmp}"
+  protenix_packages_sha="$(sha256sum "${protenix_packages_tmp}" | awk '{print $1}')"
+  jq -n \
+    --arg created_at "${created_at}" \
+    --arg pipeline_commit "${pipeline_commit}" \
+    --arg esm_commit "${esm_commit}" \
+    --arg ariax_formers_version "${ariax_formers_version}" \
+    --arg mol1_weights_sha256 "${mol1_weights_sha}" \
+    --arg protenix_revision "${protenix_revision}" \
+    --arg pipeline_packages_sha256 "${pipeline_packages_sha}" \
+    --arg protenix_packages_sha256 "${protenix_packages_sha}" \
+    --arg os_packages_sha256 "${os_packages_sha}" \
+    --slurpfile pipeline_packages "${pipeline_packages_tmp}" \
+    --slurpfile protenix_packages "${protenix_packages_tmp}" \
+    '{schema_version:1,created_at:$created_at,sources:{pipeline_commit:$pipeline_commit,esm_commit:$esm_commit,ariax_formers_version:$ariax_formers_version,mol1_weights_sha256:(if $mol1_weights_sha256 == "" then null else $mol1_weights_sha256 end),protenix_revision:$protenix_revision},inventories:{pipeline:{sha256:$pipeline_packages_sha256,packages:$pipeline_packages[0]},protenix:{sha256:$protenix_packages_sha256,packages:$protenix_packages[0]},operating_system:{sha256:$os_packages_sha256}}}' \
+    > "${sbom_tmp}"
+else
+  jq -n \
+    --arg created_at "${created_at}" \
+    --arg pipeline_commit "${pipeline_commit}" \
+    --arg esm_commit "${esm_commit}" \
+    --arg ariax_formers_version "${ariax_formers_version}" \
+    --arg mol1_weights_sha256 "${mol1_weights_sha}" \
+    --arg pipeline_packages_sha256 "${pipeline_packages_sha}" \
+    --arg os_packages_sha256 "${os_packages_sha}" \
+    --slurpfile pipeline_packages "${pipeline_packages_tmp}" \
+    '{schema_version:1,created_at:$created_at,sources:{pipeline_commit:$pipeline_commit,esm_commit:$esm_commit,ariax_formers_version:$ariax_formers_version,mol1_weights_sha256:(if $mol1_weights_sha256 == "" then null else $mol1_weights_sha256 end),protenix_revision:null},inventories:{pipeline:{sha256:$pipeline_packages_sha256,packages:$pipeline_packages[0]},protenix:null,operating_system:{sha256:$os_packages_sha256}}}' \
+    > "${sbom_tmp}"
+fi
 install -m 644 "${sbom_tmp}" /etc/esmfold2-pipeline/esmfold2-pipeline-sbom.json
 install -m 644 "${os_packages_tmp}" /etc/esmfold2-pipeline/esmfold2-os-packages.txt
 
@@ -341,12 +432,21 @@ models_preloaded_json="$(jq -Rn --arg models "${PRELOAD_MODELS_RAW}" '
 ')"
 declared_disk_gb_json="${DECLARED_DISK_GB:-null}"
 minimum_root_gb_json="${MINIMUM_ROOT_GB:-null}"
+utilities_json='["cuobjdump","curl","flock","lsof","pigz","rclone","sqlite3","tmux"]'
+required_commands=(cuobjdump curl flock lsof rclone pigz sqlite3 tmux)
+if [[ "${INSTALL_PROTENIX}" -eq 1 ]]; then
+  utilities_json='["cuobjdump","curl","flock","lsof","pigz","rclone","sqlite3","tmux","hmmscan"]'
+  required_commands+=(hmmscan)
+fi
 
 jq -n \
   --arg created_at "${created_at}" \
   --arg image_revision "esmfold2-pipeline-${pipeline_commit:0:12}" \
   --arg pipeline_commit "${pipeline_commit}" \
   --arg esm_commit "${esm_commit}" \
+  --arg ariax_formers_version "${ariax_formers_version}" \
+  --arg mol1_weights_sha256 "${mol1_weights_sha}" \
+  --arg cf_af3_sha256 "${cf_af3_sha}" \
   --arg protenix_revision "${protenix_revision}" \
   --arg protenix_checkpoint_sha256 "${checkpoint_sha}" \
   --arg nvidia_driver "${cuda_driver}" \
@@ -363,6 +463,8 @@ jq -n \
   --arg uv_lock_sha256 "${uv_lock_sha}" \
   --arg bootstrap_sha256 "${bootstrap_sha}" \
   --arg model_cache_root "${hf_cache_root}" \
+  --argjson mol1_installed "${INSTALL_MOL1}" \
+  --argjson protenix_installed "${INSTALL_PROTENIX}" \
   --argjson model_file_count "${model_file_count}" \
   --argjson model_bytes "${model_bytes}" \
   --argjson disk_gb "${actual_disk_gb}" \
@@ -370,10 +472,11 @@ jq -n \
   --argjson minimum_root_gb "${minimum_root_gb_json}" \
   --argjson models_preloaded "${models_preloaded_json}" \
   --argjson cuda_arch_targets "${CUDA_ARCH_TARGETS_JSON}" \
-  '{schema_version:2,created_at:$created_at,image_revision:$image_revision,pipeline_revision:$pipeline_commit,pipeline_commit:$pipeline_commit,esm_commit:$esm_commit,protenix_revision:$protenix_revision,protenix_checkpoint_sha256:$protenix_checkpoint_sha256,nvidia_driver:$nvidia_driver,torch_backend:$torch_backend,accelerator_backend:$accelerator_backend,cuda_runtime:$cuda_runtime,protenix_cuda_runtime:$protenix_cuda_runtime,cuequivariance_version:$cuequivariance_version,protenix_cuequivariance_version:$protenix_cuequivariance_version,cuda_compiler:$cuda_compiler,cuda_arch_targets:$cuda_arch_targets,disk_gb:$disk_gb,declared_disk_gb:$declared_disk_gb,minimum_root_gb:$minimum_root_gb,models_preloaded:$models_preloaded,model_cache_root:$model_cache_root,model_file_count:$model_file_count,model_bytes:$model_bytes,model_manifest_sha256:$model_manifest_sha256,sbom_sha256:$sbom_sha256,os_packages_sha256:$os_packages_sha256,uv_lock_sha256:$uv_lock_sha256,bootstrap_sha256:$bootstrap_sha256,utilities:["cuobjdump","curl","flock","lsof","pigz","rclone","sqlite3","tmux","hmmscan"]}' \
+  --argjson utilities "${utilities_json}" \
+  '{schema_version:2,created_at:$created_at,image_revision:$image_revision,pipeline_revision:$pipeline_commit,pipeline_commit:$pipeline_commit,esm_commit:$esm_commit,ariax_formers_version:$ariax_formers_version,mol1_installed:($mol1_installed == 1),mol1_weights_sha256:(if $mol1_weights_sha256 == "" then null else $mol1_weights_sha256 end),cf_af3_sha256:(if $cf_af3_sha256 == "" then null else $cf_af3_sha256 end),protenix_installed:($protenix_installed == 1),protenix_revision:(if $protenix_revision == "" then null else $protenix_revision end),protenix_checkpoint_sha256:(if $protenix_checkpoint_sha256 == "" then null else $protenix_checkpoint_sha256 end),nvidia_driver:$nvidia_driver,torch_backend:$torch_backend,accelerator_backend:$accelerator_backend,cuda_runtime:$cuda_runtime,protenix_cuda_runtime:(if $protenix_cuda_runtime == "" then null else $protenix_cuda_runtime end),cuequivariance_version:$cuequivariance_version,protenix_cuequivariance_version:(if $protenix_cuequivariance_version == "" then null else $protenix_cuequivariance_version end),cuda_compiler:$cuda_compiler,cuda_arch_targets:$cuda_arch_targets,disk_gb:$disk_gb,declared_disk_gb:$declared_disk_gb,minimum_root_gb:$minimum_root_gb,models_preloaded:$models_preloaded,model_cache_root:$model_cache_root,model_file_count:$model_file_count,model_bytes:$model_bytes,model_manifest_sha256:$model_manifest_sha256,sbom_sha256:$sbom_sha256,os_packages_sha256:$os_packages_sha256,uv_lock_sha256:$uv_lock_sha256,bootstrap_sha256:$bootstrap_sha256,utilities:$utilities}' \
   > /etc/esmfold2-pipeline/esmfold2-pipeline-image.json
 
-for command in cuobjdump curl flock lsof rclone pigz sqlite3 tmux hmmscan; do command -v "${command}" >/dev/null; done
+for command in "${required_commands[@]}"; do command -v "${command}" >/dev/null; done
 rm -rf /root/.cache/uv /tmp/torch_extensions*
 sync
 echo "ESMFold2-pipeline image bootstrap complete at ${pipeline_commit}"

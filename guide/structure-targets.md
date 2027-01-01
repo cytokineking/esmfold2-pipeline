@@ -4,9 +4,9 @@
 
 ## Target input modes
 
-Target input has two modes.
+Target input supports two mutually exclusive modes:
 
-**Direct sequence targets** supply the target protein sequence in YAML:
+**Direct sequence targets** provide a single-chain target protein sequence:
 
 ```yaml
 target:
@@ -14,10 +14,10 @@ target:
   sequence: ACDEFGHIKLMNPQRSTVWY
 ```
 
-**Structure-derived configs** use a PDB/mmCIF file. The pipeline parses the
-target, resolves chain/residue selectors, writes normalized target artifacts,
-and can attach target-chain distogram conditioning during design and critic
-folds.
+**Structure-derived targets** use a `.pdb`, `.cif`, or `.mmcif` file. The
+pipeline parses the target, resolves chain and residue selectors, writes
+normalized artifacts under `target/`, and attaches target distogram
+conditioning during design and critic folds:
 
 ```yaml
 target:
@@ -25,11 +25,6 @@ target:
   structure: /path/to/target.cif
   chains: [A, C]
 ```
-
-`target.sequence` and `target.structure` are mutually exclusive. A structure
-template supplies its own sequence, so `target.sequence` is not required when
-`target.structure` is set. Conversely, a direct sequence target does not require
-`target.structure`.
 
 ## Full structure-target example
 
@@ -68,7 +63,7 @@ output: /path/to/runs/il2rb-hotspot-n20
 
 ## Hotspots
 
-Hotspot syntax supports explicit mappings:
+Hotspots accept chain-keyed mappings or BindCraft-style strings:
 
 ```yaml
 target:
@@ -76,43 +71,34 @@ target:
     A: [88, 91]
 ```
 
-and BindCraft-style strings:
-
 ```yaml
 target:
   hotspots: "A:88,91"
 ```
 
-Hotspots have two roles:
+Hotspots serve two roles:
 
-- They steer the design loss when the selected loss mode uses hotspot targeting.
-- They enable final hotspot-contact gating during selection and validation
-  reporting.
+- Steer the design loss toward the chosen epitope residues.
+- Enable heavy-atom hotspot-contact gating during `select` and validation
+  reporting (`Mol-1` and optional `Protenix V2`).
 
 ### Mosaic CDR contact mode for scFv and VHH
 
-For antibody scaffolds, the default contact mode is now `mosaic_cdr`, which
-drives scFv and VHH binding through CDR residues. In this mode, the original
-whole-binder target attraction is replaced by a CDR-to-target entropy contact
+For `scfv` and `vhh` scaffolds, the default contact mode is `mosaic_cdr`, which
+replaces the whole-binder target attraction with a CDR-scoped entropy contact
 loss:
 
-- no `target.hotspots`: CDRs are encouraged to contact any selected target
-  residue.
-- with `target.hotspots`: CDRs are encouraged to contact the hotspot residues.
-- framework residues are not part of the attractive contact term.
+- Without `target.hotspots`: CDRs are attracted to any selected target residue.
+- With `target.hotspots`: CDRs are attracted to the hotspot residues.
+- Framework residues do not participate in the attractive term.
 
-Set `loss.binder_target_contact_mode: legacy` only when you explicitly want the
-original whole-binder target attraction, where framework residues can help
-satisfy the baseline binder-target contact term.
+Set `loss.binder_target_contact_mode: legacy` to restore whole-binder target
+attraction. In `mosaic_cdr` mode, legacy design-time hotspot losses are not
+added on top; `hotspot_critic_contact_cutoff_angstrom` still controls final
+hotspot pass/fail reporting.
 
-The legacy design-time hotspot loss is not added on top of this mode. Hotspots
-instead define the target-side mask for the Mosaic CDR attraction, while the
-hotspot critic cutoff still controls final hotspot pass/fail reporting and
-selection when hotspot gating is enabled.
-
-An optional framework contact penalty can discourage framework-mediated binding.
-It is disabled by default and must be enabled with a nonzero
-`mosaic_framework_contact_penalty_weight`. A good first enabled value is `1.0`.
+To actively penalize framework-mediated target contacts, set a positive
+`mosaic_framework_contact_penalty_weight` (`1.0` is a standard starting value):
 
 ```yaml
 target:
@@ -136,45 +122,43 @@ loss:
   mosaic_framework_contact_penalty_scope: target_all
 ```
 
-The framework penalty scope affects only the penalty target mask. It does not
-change the CDR attraction: CDRs still target hotspots when hotspots are present,
-and the full selected target when they are absent.
+`mosaic_framework_contact_penalty_scope` (`auto`, `hotspot`, `target_all`)
+controls only the penalty target mask; CDR attraction always targets configured
+hotspots when present.
 
 ## Structure indexing
 
-Use `structure_indexing: auth_seq_id` when you want selectors to match author
-numbering from a PDB/mmCIF file. Use `label_seq_id` for label numbering. With
-`auto`, the parser accepts unambiguous selectors and fails if author and label
-numbering disagree.
+- `auth_seq_id`: match author residue numbering from the PDB/mmCIF file.
+- `label_seq_id`: match mmCIF label numbering.
+- `auto` (default): accept unambiguous selectors and fail if author and label
+  numbering disagree.
 
 ## Distogram conditioning
 
-Structure-target conditioning uses the shared ESMFold2 fold wrapper, so it
-applies to miniprotein, scFv, and VHH campaigns. Same-chain target distograms
-can condition each selected target chain, and the default
-`conditioning.assembly: auto` additionally conditions selected target-target
-chain-pair blocks for multichain targets in both the design and critic folds.
-Set `conditioning.assembly: false` to opt out. Target-binder geometry is left
-for the model to predict.
+Structure-target conditioning applies across `miniprotein`, `scfv`, and `vhh`
+campaigns. Same-chain target distograms condition each selected target chain,
+and `conditioning.assembly: auto` (default) also conditions selected
+target-target chain-pair blocks on multichain targets during both design and
+critic folds (`assembly: false` opts out). Target-binder geometry is always
+predicted freely.
 
-Conditioning injects the raw target distances as model pair features before the
-folding trunk, and is used for both design folds and critic re-evaluation. If
-the selected ESMFold2 model does not expose the required distance-bin embedding,
-the pipeline fails fast instead of silently running without structure
-conditioning.
+Target distances are injected as pair features before the folding trunk; if the
+selected model lacks the required distance-bin embedding, the pipeline fails
+fast. The normalized target file (`target/normalized_target.cif`) is also
+reused automatically as the Slot-0 structural template during Mol-1 validation
+(and optional Protenix V2 validation) when `use_template` is `auto` or `true`.
 
 ### Partial templates for unresolved residues
 
-If the selected structure has unresolved residues but the full sequence register
-can be recovered from mmCIF metadata, PDB `SEQRES`, or
-`target.structure.sequences`, distogram conditioning automatically uses a
-partial mask. Unresolved residues stay in the target sequence and folded output,
-but their missing template distances are excluded from conditioning.
+When a structure has missing coordinates whose full sequence register is
+recoverable from mmCIF metadata, PDB `SEQRES`, or `target.structure.sequences`,
+distogram conditioning masks out unresolved pairs automatically while keeping
+the full target sequence in the folded complex.
 
 Structure-backed targets default to `conditioning.mode: distogram`, including
-YAML-free `launch --target-structure` runs. Set `conditioning.mode: none` to opt
-out, or set `conditioning.require_resolved: true` when you want strict
-dense-template behavior that rejects any unresolved representative coordinates:
+YAML-free `launch --target-structure` runs. Set `conditioning.mode: none` to
+disable conditioning, or set `conditioning.require_resolved: true` to reject
+structures with any unresolved representative coordinates:
 
 ```yaml
 target:
@@ -185,7 +169,6 @@ target:
 
 ## PDB output limit
 
-Selected target chains and the auto-assigned binder chain must be representable
-as unique one-character PDB chain IDs. `check` fails early for multi-character or
-otherwise incompatible chain IDs. mmCIF structure export is planned for that
-edge case.
+Selected target chains and the auto-assigned binder chain must map to unique
+single-character PDB chain IDs; `check` fails early if chain IDs are
+multi-character or collide.

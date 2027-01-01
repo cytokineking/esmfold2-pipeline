@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import types
 import unittest
@@ -365,16 +366,23 @@ class GPUSmokeTest(unittest.TestCase):
             CUE_AVAILABLE=True,
             COMPILE=False,
         )
-        old_cache = adapter_module._LOCAL_ESMC_CACHE
-        adapter_module._LOCAL_ESMC_CACHE = None
-        try:
+        # Auto selection probes installed providers independently of CUE_AVAILABLE.
+        with (
+            patch.dict(os.environ, {"ESMFOLD2_PIPELINE_DEVICE": "cuda"}),
+            patch.dict(sys.modules, {
+                "ariax_formers": None,
+                "cuequivariance_torch": types.ModuleType("cuequivariance_torch"),
+            }),
+            patch.object(adapter_module, "total_cuda_vram_gib", return_value=None),
+            patch.object(adapter_module, "_LOCAL_ESMC_CACHE", None),
+            patch.object(adapter_module, "_LOCAL_ESMC_CACHE_DEVICE", None),
+        ):
             runtime = adapter_module._load_local_runtime_models(
                 fake_module,
                 inversion_model_name="inv-model",
                 critic_name="critic-model",
+                kernel_backend="auto",
             )
-        finally:
-            adapter_module._LOCAL_ESMC_CACHE = old_cache
 
         self.assertEqual(
             fold_from_pretrained_calls,
@@ -621,17 +629,18 @@ class GPUSmokeTest(unittest.TestCase):
             CUE_AVAILABLE=False,
             COMPILE=False,
         )
-        old_esmc_cache = adapter_module._LOCAL_ESMC_CACHE
-        adapter_module._LOCAL_ESMC_CACHE = None
-        try:
-            with patch.object(adapter_module, "_LOCAL_CRITIC_LM_DROPOUT", 0.5):
-                runtime = adapter_module._load_local_runtime_models(
-                    fake_module,
-                    inversion_model_name="same-model",
-                    critic_name="same-model",
-                )
-        finally:
-            adapter_module._LOCAL_ESMC_CACHE = old_esmc_cache
+        # The two roles share weights even with their different default dropouts.
+        with (
+            patch.dict(os.environ, {"ESMFOLD2_PIPELINE_DEVICE": "cpu"}),
+            patch.object(adapter_module, "_LOCAL_ESMC_CACHE", None),
+            patch.object(adapter_module, "_LOCAL_ESMC_CACHE_DEVICE", None),
+        ):
+            runtime = adapter_module._load_local_runtime_models(
+                fake_module,
+                inversion_model_name="same-model",
+                critic_name="same-model",
+                kernel_backend="stock",
+            )
 
         self.assertEqual(
             fold_from_pretrained_calls,
@@ -715,20 +724,24 @@ class GPUSmokeTest(unittest.TestCase):
             CUE_AVAILABLE=False,
             COMPILE=False,
         )
-        old_esmc_cache = adapter_module._LOCAL_ESMC_CACHE
-        adapter_module._LOCAL_ESMC_CACHE = None
-        try:
-            adapter_module._load_local_runtime_models(
+        with (
+            patch.dict(os.environ, {"ESMFOLD2_PIPELINE_DEVICE": "cpu"}),
+            patch.object(adapter_module, "_LOCAL_ESMC_CACHE", None),
+            patch.object(adapter_module, "_LOCAL_ESMC_CACHE_DEVICE", None),
+        ):
+            runtime = adapter_module._load_local_runtime_models(
                 fake_module,
-                inversion_model_name="same-model",
-                critic_name="same-model",
+                inversion_model_name="inv-model",
+                critic_name="critic-model",
+                kernel_backend="stock",
             )
-        finally:
-            adapter_module._LOCAL_ESMC_CACHE = old_esmc_cache
 
         self.assertEqual(
             fold_from_pretrained_calls,
-            [("biohub/same-model", False), ("biohub/same-model", False)],
+            [("biohub/inv-model", False), ("biohub/critic-model", False)],
+        )
+        self.assertIsNot(
+            runtime.inversion_models["inv-model"], runtime.critic_models["critic-model"]
         )
 
     def test_model_preflight_uses_local_runtime_by_default(self) -> None:
@@ -1249,12 +1262,15 @@ class GPUSmokeTest(unittest.TestCase):
     def test_local_design_backend_wires_runtime_into_local_gradient_loop(self) -> None:
         captured: dict[str, object] = {}
 
-        class FakeLocalApp:
-            inversion_models = {"inv": "inversion-model"}
-            critic_models = {DEFAULT_CRITIC_NAME: "critic-model"}
-            esmc_model = "esmc-model"
-
-        complex_builder = object()
+        feature_cache = adapter_module.StaticTargetFeatureCache()
+        encoder_cache = adapter_module.TargetBinderESMCEncoderCache()
+        runtime_models = RuntimeModels(
+            inversion_models={"inv": "inversion-model"},
+            critic_models={DEFAULT_CRITIC_NAME: "critic-model"},
+            esmc_model="esmc-model",
+            helpers={"feature_cache": feature_cache, "encoder_cache": encoder_cache},
+        )
+        complex_builder = Mock(return_value=FakeComplex())
         fake_module = types.SimpleNamespace(
             TARGET_SEQUENCES={"ctla4": "TARGETSEQ"},
             fold_and_get_distogram=lambda *args, **kwargs: (_ for _ in ()).throw(
@@ -1297,7 +1313,7 @@ class GPUSmokeTest(unittest.TestCase):
             side_effect=AssertionError("tutorial module should not load"),
         ), patch(
             "esmfold2_pipeline.esm_adapter.binder_design._load_local_runtime_models",
-            return_value=FakeLocalApp(),
+            return_value=runtime_models,
         ), patch(
             "esmfold2_pipeline.esm_adapter.binder_design.run_gradient_design_loop",
             side_effect=fake_gradient_loop,
@@ -1326,33 +1342,41 @@ class GPUSmokeTest(unittest.TestCase):
             captured["critic_models"],
             {DEFAULT_CRITIC_NAME: "critic-model"},
         )
-        with patch.object(
-            adapter_module,
-            "_fold_and_get_distogram_for_sequence_target",
-            return_value={"seq_list": ["TARGETSEQ|AA"]},
-        ) as sequence_fold:
-            direct_fold = captured["fold_complex"](
-                "model",
-                "TARGETSEQ",
-                "target-one-hot",
-                "design",
-                num_loops=1,
-                num_sampling_steps=50,
-                calculate_confidence=True,
-                seed=4,
-            )
-        self.assertEqual(direct_fold, {"seq_list": ["TARGETSEQ|AA"]})
-        sequence_fold.assert_called_once_with(
-            fake_module,
-            "model",
-            "TARGETSEQ",
-            "target-one-hot",
-            "design",
-            num_loops=1,
-            num_sampling_steps=50,
-            calculate_confidence=True,
-            seed=4,
-        )
+        for loops, steps, dropout, mode in (
+            (1, 50, 0.5, adapter_module.FoldOutputMode.SELECTION),
+            (3, 200, 0.25, adapter_module.FoldOutputMode.FULL),
+        ):
+            with self.subTest(num_loops=loops), patch.object(
+                adapter_module,
+                "_fold_and_get_distogram_for_sequence_target",
+                return_value={"seq_list": ["TARGETSEQ|AA"]},
+            ) as sequence_fold:
+                direct_fold = captured["fold_complex"](
+                    "model",
+                    "TARGETSEQ",
+                    "target-one-hot",
+                    "design",
+                    num_loops=loops,
+                    num_sampling_steps=steps,
+                    calculate_confidence=True,
+                    seed=4,
+                )
+                self.assertEqual(direct_fold, {"seq_list": ["TARGETSEQ|AA"]})
+                sequence_fold.assert_called_once_with(
+                    fake_module,
+                    "model",
+                    "TARGETSEQ",
+                    "target-one-hot",
+                    "design",
+                    num_loops=loops,
+                    num_sampling_steps=steps,
+                    calculate_confidence=True,
+                    seed=4,
+                    feature_cache=feature_cache,
+                    encoder_cache=encoder_cache,
+                    lm_dropout_override=dropout,
+                    output_mode=mode,
+                )
         with patch.object(
             adapter_module.design_plm,
             "compute_esmc_pseudoperplexity_nll",
@@ -1376,7 +1400,9 @@ class GPUSmokeTest(unittest.TestCase):
             functional="functional-runtime",
             tokenizer_factory="tokenizer-runtime",
         )
-        self.assertIs(captured["build_complex"], fake_module.build_complex)
+        built = captured["build_complex"]("inputs", "output", batch_index=1)
+        self.assertIs(built, complex_builder.return_value)
+        complex_builder.assert_called_once_with("inputs", "output", batch_index=1)
         with patch.object(
             adapter_module.design_metrics,
             "compute_distogram_iptm_proxy",
@@ -3409,6 +3435,111 @@ class GPUSmokeTest(unittest.TestCase):
         self.assertEqual(float(atom_lines[0][60:66]), 91.25)
         self.assertEqual(float(atom_lines[1][60:66]), 91.25)
         self.assertEqual(float(atom_lines[2][60:66]), 42.5)
+
+    def test_artifact_from_design_run_uses_matching_per_lane_confidence_fold(self) -> None:
+        class _TwoRes:
+            def to_pdb_string(self) -> str:
+                return _pdb_atom_line(1, "CA", "GLY", "A", 1, "", 0.0, 0.0, 0.0) + _pdb_atom_line(2, "CA", "SER", "B", 1, "", 1.0, 0.0, 0.0)
+
+        lane0 = {"seq_list": ["G|S"], "ptm": np.array(0.84), "plddt": np.array([[0.92, 0.88]]), "output": {"ptm": np.array(0.84), "plddt": np.array([[0.92, 0.88]])}}
+        lane1 = {"seq_list": ["G|V"], "ptm": np.array(0.25), "plddt": np.array([[0.31, 0.29]]), "output": {"ptm": np.array(0.25), "plddt": np.array([[0.31, 0.29]])}}
+        design_run = DesignRunResult(
+            best_sequences=["G|S", "G|V"],
+            trajectory={},
+            critic_results=[
+                {"critic_name": "critic-model", "batch_idx": 0, "designed_sequence": "G|S", "complex": _TwoRes(), "final_loss": 1.0, "iptm": 0.85, "confidence_fold": lane0},
+                {"critic_name": "critic-model", "batch_idx": 1, "designed_sequence": "G|V", "complex": _TwoRes(), "final_loss": 2.0, "iptm": 0.30, "confidence_fold": lane1},
+            ],
+            last_confidence_fold=lane1,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spec = replace(self._runtime_cache_test_spec(), campaign_dir=Path(tmpdir), binder_scaffold="miniprotein")
+            prompt = adapter_module.BinderPromptPlan("minibinder", "#", False, (), {}, ())
+            artifact = adapter_module._artifact_from_design_run(
+                spec=spec, binder_design=None, prompt_plan=prompt, target_sequence_for_design="G",
+                target_geometry_drift_indices=(), design_run=design_run,
+            )
+            atoms = [ln for ln in (Path(tmpdir) / artifact.structure_path).read_text().splitlines() if ln.startswith("ATOM")]
+        self.assertEqual((artifact.designed_sequence, float(atoms[0][60:66]), float(atoms[1][60:66])), ("S", 92.0, 88.0))
+        self.assertAlmostEqual(artifact.critic_metrics["ptm"], 0.84)
+        self.assertAlmostEqual(artifact.critic_metrics["plddt_complex"], 90.0)
+        json.dumps(artifact.design_metrics, allow_nan=False)
+        json.dumps(artifact.critic_metrics, allow_nan=False)
+
+    def test_local_design_early_exit_context_and_env_override_precedence(self) -> None:
+        from esmfold2_pipeline.design.telemetry import StepTelemetryRecord
+        from esmfold2_pipeline.execution.local import run_campaign
+        from esmfold2_pipeline.execution.multi import _worker_env
+        from esmfold2_pipeline.planning import plan_campaign
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target_path = root / "target.pdb"
+            _write_test_pdb(target_path)
+            hs_target = parse_structure_target(StructureTargetConfig(path=target_path, chains=("A",), hotspots={"A": ("2",)}, conditioning_mode="distogram"))
+            base_spec = replace(self._runtime_cache_test_spec(), campaign_dir=root, binder_scaffold="miniprotein", steps=150)
+
+            for sc in ("miniprotein", "vhh", "scfv"):
+                self.assertEqual(adapter_module._canonical_early_exit_modality(replace(base_spec, binder_scaffold=sc)), sc)
+            self.assertFalse(adapter_module._has_custom_loss_overrides(base_spec, modality="miniprotein", target_hotspots=()))
+            self.assertFalse(adapter_module._has_custom_loss_overrides(replace(base_spec, structure_target=hs_target, hotspot_contact_weight=2.0), modality="miniprotein", target_hotspots=(1,)))
+            self.assertTrue(adapter_module._has_custom_loss_overrides(replace(base_spec, structure_target=hs_target, hotspot_contact_weight=5.0), modality="miniprotein", target_hotspots=(1,)))
+            self.assertTrue(adapter_module._has_custom_loss_overrides(replace(base_spec, binder_scaffold="vhh", binder_target_contact_mode="mosaic_cdr", mosaic_cdr_contact_weight=1.5), modality="vhh", target_hotspots=(1,)))
+            self.assertTrue(adapter_module._has_custom_loss_overrides(replace(base_spec, structure_target=hs_target, target_geometry_drift=TargetGeometryDriftConfig(enabled=True, weight=5.0)), modality="miniprotein", target_hotspots=(1,)))
+
+            fake_rt = adapter_module._LocalDesignRuntime(
+                binder_design=types.SimpleNamespace(
+                    TARGET_SEQUENCES={"target": "GG"}, torch=types.SimpleNamespace(), F=types.SimpleNamespace(), optim=types.SimpleNamespace(),
+                    seed_context=lambda _s: types.SimpleNamespace(__enter__=lambda s: None, __exit__=lambda s, *a: None),
+                    ESMCTokenizer=object, build_complex=lambda i, o: object(),
+                ),
+                runtime_models=RuntimeModels({"inv-model": object()}, {"critic-model": object()}, object(), {}),
+            )
+            calls: list[dict[str, object]] = []
+            prompt = adapter_module.BinderPromptPlan("minibinder", "##", False, (), {}, ())
+            with (
+                patch.object(adapter_module, "_get_or_load_local_design_runtime", return_value=fake_rt) as m_rt,
+                patch.object(adapter_module, "run_gradient_design_loop", side_effect=lambda **kw: (calls.append(kw) or DesignRunResult(["GG|AA"], {}, []))),
+                patch.dict(os.environ, {"ESMFOLD2_KERNEL_BACKEND": "stock", "ESMFOLD2_EARLY_EXIT_MODE": "safe", "ESMFOLD2_DESIGN_BATCH_SIZE": "2"}, clear=False),
+            ):
+                adapter_module._run_local_design(base_spec, prompt_plan=prompt, target_sequence_for_design="GG", target_geometry_drift_indices=())
+                adapter_module._run_local_design(base_spec, prompt_plan=prompt, target_sequence_for_design="GG", target_geometry_drift_indices=(), min_esm_iptm=0.50)
+                adapter_module._run_local_design(replace(base_spec, structure_target=hs_target, hotspot_contact_weight=5.0), prompt_plan=prompt, target_sequence_for_design="GG", target_geometry_drift_indices=())
+            self.assertEqual((m_rt.call_args_list[0].kwargs["kernel_backend"], calls[0]["batch_size"]), ("stock", 2))
+            rec40 = StepTelemetryRecord(step=40, temperature=0.82, distogram_iptm_proxy=0.01)
+            self.assertTrue(calls[0]["early_exit_evaluator"].evaluate(rec40).should_stop)
+            self.assertIn("relaxed_min_iptm_threshold", calls[1]["early_exit_evaluator"].evaluate(rec40).bypass_reason)
+            self.assertEqual(calls[2]["early_exit_evaluator"].evaluate(rec40).bypass_reason, "custom_loss_weights")
+
+            # Precedence: explicit run_campaign args > env vars > campaign YAML; _worker_env respects extra_env.
+            cdir = root / "campaign"
+            cfg_path = root / "config.yaml"
+            cfg_path.write_text(
+                f"target:\n  name: ctla4\nbinder:\n  scaffold: miniprotein\n"
+                f"campaign:\n  num_designs: 1\n  steps: 1\n  kernel_backend: cuequivariance\n  early_exit_mode: safe\n  design_batch_size: 1\n"
+                f"validation:\n  model: mol-1\n  min_esm_iptm: 0.55\noutput: {cdir}\n"
+            )
+            plan_campaign(cfg_path)
+            seen: list[dict[str, object]] = []
+            fake_art = lambda **kw: (seen.append(kw) or adapter_module.DesignCandidateArtifact(kw["candidate_id"], "AAAA", None, kw["critic_name"], "", {"early_exit_stopped": True}, {"iptm": 0.7}))
+            env_patch = {"ESMFOLD2_KERNEL_BACKEND": "stock", "ESMFOLD2_EARLY_EXIT_MODE": "off", "ESMFOLD2_DESIGN_BATCH_SIZE": "2"}
+            with (
+                patch.dict(os.environ, env_patch, clear=False),
+                patch("esmfold2_pipeline.execution.local.run_binder_design_artifact", side_effect=fake_art),
+                patch("esmfold2_pipeline.execution.local.release_accelerator_memory"),
+                patch("esmfold2_pipeline.execution.local.enqueue_msa_prefetch_for_candidate"),
+            ):
+                run_campaign(cdir, worker_id="w-env")
+                self.assertEqual((seen[0]["kernel_backend"], seen[0]["early_exit_mode"], seen[0]["design_batch_size"]), ("stock", "off", 2))
+                self.assertAlmostEqual(seen[0]["min_esm_iptm"], 0.55)
+                with connect_database(cdir / "campaign.sqlite") as conn:
+                    conn.execute("UPDATE shards SET status='pending', claim_worker_id=NULL")
+                    conn.commit()
+                seen.clear()
+                run_campaign(cdir, worker_id="w-exp", kernel_backend="ariax_formers", early_exit_mode="balanced", design_batch_size=3)
+                self.assertEqual((seen[0]["kernel_backend"], seen[0]["early_exit_mode"], seen[0]["design_batch_size"]), ("ariax", "balanced", 3))
+                self.assertEqual(_worker_env(gpu_id="0", disable_hf_xet=True, extra_env=None)["ESMFOLD2_EARLY_EXIT_MODE"], "off")
+                self.assertEqual(_worker_env(gpu_id="0", disable_hf_xet=True, extra_env={"ESMFOLD2_EARLY_EXIT_MODE": "balanced"})["ESMFOLD2_EARLY_EXIT_MODE"], "balanced")
 
 
 if __name__ == "__main__":

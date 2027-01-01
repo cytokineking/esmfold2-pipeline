@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Any
 
+from esmfold2_pipeline.artifact_layout import validator_dir
 from esmfold2_pipeline.db import connect_database
 
 
@@ -46,6 +47,10 @@ class CampaignStatus:
     validation_msa_failures: list[MsaFailureSummary]
     attempt_status_counts: dict[str, int]
     issues: list[ReconciliationIssue]
+    validation_status_by_model: dict[str, dict[str, int]] = field(
+        default_factory=dict
+    )
+    validation_pose_status_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def missing_artifact_count(self) -> int:
@@ -82,6 +87,8 @@ class CampaignStatus:
                 "candidates": self.candidate_status_counts,
                 "critics": self.critic_status_counts,
                 "validation_tasks": self.validation_status_counts,
+                "validation_tasks_by_model": self.validation_status_by_model,
+                "validation_pose_status": self.validation_pose_status_counts,
                 "validation_structures": self.validation_structure_status_counts,
                 "validation_msa_jobs": self.validation_msa_status_counts,
                 "validation_tasks_blocked_by_msa": (
@@ -237,10 +244,16 @@ def inspect_campaign(campaign_dir: str | Path) -> CampaignStatus:
         candidate_counts = _status_counts(conn, "candidates")
         critic_counts = _status_counts(conn, "critic_metrics")
         validation_counts = _status_counts(conn, "validation_tasks")
+        validation_by_model = _validation_status_by_model(conn)
+        validation_pose_counts = _validation_pose_status_counts(conn)
         validation_structure_counts = _status_counts(conn, "validation_structures")
         validation_msa_counts = _status_counts(conn, "validation_msa_jobs")
         attempt_counts = _status_counts(conn, "attempts")
-        expected_artifacts = _expected_artifacts(root, validation_configured)
+        expected_artifacts = _expected_artifacts(
+            root,
+            validation_configured,
+            validation_models=tuple(validation_by_model),
+        )
         terminal_failure_count = _terminal_failure_count(
             shard_counts=shard_counts,
             candidate_counts=candidate_counts,
@@ -282,6 +295,8 @@ def inspect_campaign(campaign_dir: str | Path) -> CampaignStatus:
             validation_msa_failures=_validation_msa_failures(conn),
             attempt_status_counts=attempt_counts,
             issues=sorted(issues, key=lambda issue: (issue.kind, issue.path)),
+            validation_status_by_model=validation_by_model,
+            validation_pose_status_counts=validation_pose_counts,
         )
     finally:
         conn.close()
@@ -382,6 +397,59 @@ def _validation_msa_failures(conn) -> list[MsaFailureSummary]:
     ]
 
 
+def _validation_status_by_model(conn) -> dict[str, dict[str, int]]:
+    if not _table_exists(conn, "validation_tasks"):
+        return {}
+    cols = _table_columns(conn, "validation_tasks")
+    if not {"model_name", "status"}.issubset(cols):
+        return {}
+    grouped: dict[str, dict[str, int]] = {}
+    for row in conn.execute(
+        """
+        SELECT model_name, status, COUNT(*) AS count
+        FROM validation_tasks
+        GROUP BY model_name, status
+        ORDER BY model_name, status
+        """
+    ):
+        model_name = str(row["model_name"] or "")
+        status = str(row["status"] or "")
+        grouped.setdefault(model_name, {})[status] = int(row["count"])
+    return grouped
+
+
+def _validation_pose_status_counts(conn) -> dict[str, int]:
+    if not _table_exists(conn, "validation_tasks"):
+        return {}
+    cols = _table_columns(conn, "validation_tasks")
+    if "pose_status" not in cols:
+        return {}
+    select_metrics = ", metrics_json" if "metrics_json" in cols else ""
+    counts: dict[str, int] = {}
+    for row in conn.execute(
+        f"SELECT pose_status{select_metrics} FROM validation_tasks"
+    ):
+        pose_status = row["pose_status"]
+        if pose_status in (None, "") and select_metrics:
+            pose_status = _json_object(row["metrics_json"]).get("pose_status")
+        if pose_status in (None, ""):
+            continue
+        key = str(pose_status).strip().lower()
+        if not key:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _table_columns(conn, table: str) -> set[str]:
+    if not _table_exists(conn, table):
+        return set()
+    return {
+        str(row["name"])
+        for row in conn.execute(f"PRAGMA table_info({table})")
+    }
+
+
 def _table_exists(conn, table: str) -> bool:
     return (
         conn.execute(
@@ -405,7 +473,12 @@ def _json_object(value: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _expected_artifacts(root: Path, validation_configured: bool) -> dict[str, bool]:
+def _expected_artifacts(
+    root: Path,
+    validation_configured: bool,
+    *,
+    validation_models: tuple[str, ...] = (),
+) -> dict[str, bool]:
     artifacts = {
         "config": (root / "config.yaml").is_file(),
         "resolved_config": (root / "resolved_config.yaml").is_file(),
@@ -416,14 +489,20 @@ def _expected_artifacts(root: Path, validation_configured: bool) -> dict[str, bo
         ).is_file(),
     }
     if validation_configured:
+        if validation_models:
+            validation_results_present = all(
+                (root / validator_dir(model) / "validation_results.csv").is_file()
+                for model in validation_models
+            )
+        else:
+            validation_results_present = (
+                root / "validation" / "mol_1" / "validation_results.csv"
+            ).is_file() or (
+                root / "validation" / "protenix_v2" / "validation_results.csv"
+            ).is_file()
         artifacts.update(
             {
-                "validation_results": (
-                    root
-                    / "validation"
-                    / "protenix_v2"
-                    / "validation_results.csv"
-                ).is_file(),
+                "validation_results": validation_results_present,
                 "combined_ranking": (
                     root / "ranked_results" / "combined_ranking.csv"
                 ).is_file(),

@@ -51,13 +51,33 @@ def mps_seed_context(torch, upstream_context, seed):
             torch.mps.set_rng_state(state)
 
 
-def optimize_mps_trunk(model) -> None:
+def _is_afm_accelerated(module) -> bool:
+    if bool(getattr(module, "_afm_accelerated", False)):
+        return True
+    fwd = getattr(module, "forward", None)
+    if fwd is not None:
+        if bool(getattr(fwd, "_afm_accelerated", False)):
+            return True
+        func = getattr(fwd, "__func__", None)
+        if func is not None and bool(getattr(func, "_afm_accelerated", False)):
+            return True
+        mod_name = getattr(func or fwd, "__module__", "") or ""
+        if mod_name.startswith("ariax_formers"):
+            return True
+    return str(getattr(module, "__module__", "") or "").startswith("ariax_formers")
+
+
+def optimize_mps_trunk(model, *, skip_accelerated: bool = True) -> None:
     """Split frozen projection weights instead of slow strided activations.
 
     The input and all intermediate activations remain PyTorch tensors, so the
     full gradient with respect to soft residue types remains available.  The
     projection and transition code is adapted from abhi0raj/esmfold2-mlx
     (MIT; see esmfold2_pipeline/notices).
+
+    When ``skip_accelerated=True`` (the default), modules already accelerated
+    by ``ariax-formers`` are left untouched so their native kernels are never
+    overwritten.
     """
     import torch
     import torch.nn.functional as F
@@ -98,6 +118,8 @@ def optimize_mps_trunk(model) -> None:
         )
 
     for module in model.modules():
+        if skip_accelerated and _is_afm_accelerated(module):
+            continue
         if isinstance(module, TriangleMultiplicativeBlock):
             if module.proj_bundle.bias is not None:
                 raise RuntimeError("MPS triangle optimization requires bias-free weights")

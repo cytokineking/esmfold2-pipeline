@@ -1,33 +1,39 @@
 # ESMFold2 Pipeline
 
-![License: Elastic-2.0](https://img.shields.io/badge/license-Elastic--2.0-blue)
+[![License: AriaxBio-SAL-1.2](https://img.shields.io/badge/License-LicenseRef--AriaxBio--SAL--1.2-blue.svg)](LICENSE)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 ![Status: source-available](https://img.shields.io/badge/status-source--available-green)
 
 **Design protein binders against your target with ESMFold2 — at campaign scale.**
 ESMFold2 Pipeline turns the [ESM cookbook](https://github.com/Biohub/esm)
-binder-design tutorial into a configurable pipeline for real miniprotein, scFv,
-and VHH campaigns: give it a target (a sequence or a structure), point it at the
-epitope you care about, and it generates, scores, validates, and ranks binder
-designs across your GPUs.
+binder-design method into a hardware-accelerated, resumable pipeline for
+miniprotein, scFv, and VHH campaigns. Accelerated by default with
+[ariax-formers](https://github.com/cytokineking/ariax-formers) fused kernels,
+distogram-only design steps, zero-duplicate model residency, and native Mol-1
+validation, it generates, scores, validates, and ranks binder designs across
+NVIDIA GPUs, Apple Silicon, and Cloud TPUs.
 
-> **Run with zero setup:** ESMFold2 Pipeline runs as a managed workflow on [Ariax Bio](https://www.ariax.bio/resources/esmfold2-pipeline-arrives-at-ariax-bio) — pay strictly for elapsed GPU seconds with no subscription ([ESMFold2-pipeline setup guide](https://www.ariax.bio/docs/esmfold2-pipeline-project-setup)).
+> **Run with zero setup:** ESMFold2 Pipeline runs as a managed workflow on
+> [Ariax Bio](https://www.ariax.bio/resources/esmfold2-pipeline-arrives-at-ariax-bio)
+> — pay strictly for elapsed GPU seconds with no subscription
+> ([setup guide](https://www.ariax.bio/docs/esmfold2-pipeline-project-setup)).
 
 ```mermaid
 flowchart LR
     T["Target<br/>sequence · structure · multi-chain<br/>+ optional hotspots"] --> D["ESMFold2<br/>binder design"]
     D --> C["ESMFold2 critic<br/>structure + ipTM"]
-    C --> V["Protenix validation<br/>optional second opinion"]
+    C --> V["Mol-1 validation<br/>(default; optional Protenix V2)"]
     V --> R["Ranking &<br/>shortlist"]
     C -. "validation off" .-> R
 ```
 
 ## Contents
 
-- [What is this?](#what-is-this)
 - [Highlights](#highlights)
 - [How it works](#how-it-works)
+- [Performance & hardware acceleration](#performance--hardware-acceleration)
 - [Quickstart](#quickstart)
+  - [Linux / NVIDIA CUDA](#linux--nvidia-cuda)
   - [Apple Silicon](#apple-silicon)
 - [Design modalities](#design-modalities)
 - [Results](#results)
@@ -38,92 +44,114 @@ flowchart LR
 - [License](#license)
 - [Built on](#built-on)
 
-## What is this?
-
-The [ESM cookbook](https://github.com/Biohub/esm) from the ESM team provides an
-excellent binder-design method and a tutorial that demonstrates it — the
-foundation this project builds on. The cookbook is ideal for learning the method
-and exploring designs interactively.
-
-ESMFold2 Pipeline extends that method into a tool for running production design
-campaigns. You describe a campaign in a short YAML file (or a single command),
-and the pipeline generates binder designs, scores them, optionally validates them
-with an independent structure predictor, and hands you a ranked shortlist ready
-for the bench — for miniprotein, scFv, and VHH binders alike.
-
-It is built to run **hundreds to thousands of designs in parallel — across all
-your GPUs by default, or a subset you choose — and to resume cleanly after any
-interruption**, so launching a full campaign is a single command. The
-orchestration internals stay out of your way (and live in the code for anyone
-who wants them).
-
 ## Highlights
 
-Built on the ESM design method, and incorporating antibody-targeting concepts
-from [escalante-bio/mosaic](https://github.com/escalante-bio/mosaic), this
-pipeline adds:
+Built on the [Biohub ESM](https://github.com/Biohub/esm) binder-design method,
+[ariax-formers](https://github.com/cytokineking/ariax-formers), and
+antibody-targeting ideas from
+[escalante-bio/mosaic](https://github.com/escalante-bio/mosaic):
 
-- **Structural template inputs.** Design against a real PDB/mmCIF target, and
-  build antibodies on real clinical framework **structures** (scFv VH–VL and VHH
-  coordinates), not just sequences.
-- **Multi-chain target support.** Target complexes and assemblies, not just a
-  single chain, with optional chain-pair geometry conditioning.
-- **Hotspot / epitope targeting.** Steer designs toward specific target residues
-  and gate the final selection on real hotspot contact. For scFv and VHH
-  campaigns, an optional Mosaic-style CDR contact mode can make CDRs carry the
-  binder-target attraction, with an optional framework contact penalty.
-- **Distogram conditioning.** Inject the target's own geometry as a structural
-  prior during both design and scoring; partial templates handle unresolved
-  residues automatically.
-- **Automatic MSA handling & reuse.** Validation prefetches, caches, and reuses
-  target and binder MSAs across designs and resumes — rate-limited so you never
-  hammer the MSA server.
-- **Evaluator-aware consensus ranking.** Preserve ESMFold2 selection provenance,
-  then combine ESMFold2 and scoped validator confidence with a configurable
-  target-aligned binder RMSD gate and agreement contribution.
-- **Clinical antibody framework panels.** Structurally-backed scFv (clinical mAb)
-  and VHH panels, ready to sweep many frameworks in a single campaign.
-- **Parallel, resumable campaigns on your own hardware.** Run hundreds to
-  thousands of designs across your GPUs — all of them by default, or specific
-  ones you select — and resume cleanly after any interruption.
+- **Hardware-accelerated design with [`ariax-formers`](https://github.com/cytokineking/ariax-formers).**
+  Installed by default for fused ESMFold2/ESMC attention and triangle kernels
+  (automatic cuEquivariance/stock fallback), paired with distogram-only design
+  steps, target embedding/template caching, shared model residency, batched
+  PLM/contact losses, and `early_exit` (`shadow` default).
+- **Native Mol-1 validation by default.** Re-folds miniprotein, VHH, and scFv
+  designs with compiled `cf-af3 --model=mol1` on CUDA/Metal or vendored
+  JAX/Pallas `mol1_tpu` on Cloud TPU, using cached target-only ColabFold MSAs,
+  Slot-0/Slot-1 structural templates, and `interface_v1` pose gating — with no
+  `hmmer`, `abnumber`, or `anarcii` requirement.
+- **Optional Protenix V2 coexistence.** Add Protenix V2 alongside Mol-1
+  (`--protenix` or `validation.protenix.enabled: true`) or run Protenix-only
+  (`--validate-model protenix-v2`).
+- **Structural templates & multi-chain targets.** Design against single- or
+  multi-chain PDB/mmCIF targets with distogram conditioning (automatic partial
+  masking for unresolved residues) and optional target geometry drift restraint.
+- **Clinical antibody panels & Mosaic CDR targeting.** Bundled
+  structurally-backed scFv and VHH frameworks sweep in a single campaign using
+  CDR-scoped `mosaic_cdr` contact loss and an optional framework contact
+  penalty.
+- **Resumable multi-GPU execution.** A SQLite schema v6 ledger with
+  generation-fenced validation leases and heartbeat recovery lets interrupted
+  campaigns resume cleanly without repeating finished work.
 
 ## How it works
 
-Every campaign runs the four stages in the diagram above:
+1. **Design** — ESMFold2 optimizes binder sequences against the target using
+   distogram conditioning, optional hotspot steering, and ESMC masked
+   language-model regularization.
+2. **Critic** — Each designed sequence is re-folded in complex with the target
+   and scored by binder-target scoped **ipTM** and distogram contact metrics.
+3. **Validate** — Selected candidates are re-predicted with
+   [Mol-1](guide/validation.md) (`interface_v1` pose gating on `ib_rmsd`,
+   `epitope_rmsd`, and `fnat`) and optionally
+   [Protenix V2](guide/validation.md#optional-additional-evaluator-protenix-v2).
+4. **Rank & export** — Without a validator, candidates rank by scoped ESMFold2
+   ipTM. With validation, `analyze` ranks eligible hits by evaluator consensus
+   (`consensus_v2` for Mol-1 / `interface_v1`, `consensus` for Protenix-only)
+   and exports paired structures under `ranked_results/top_ranked/`.
 
-1. **Design** — for each requested candidate, ESMFold2 generates a binder against
-   your target. Designs can be steered toward chosen hotspot residues and
-   conditioned on the target's own structure (see [Highlights](#highlights)).
-2. **Critic** — each design is re-folded in complex with the target and scored,
-   most importantly by interface **ipTM** — a confidence proxy for whether the
-   binder actually engages the target.
-3. **Validate (optional)** — selected designs are re-predicted with
-   [Protenix](guide/validation.md) for an orthogonal structural opinion (ipTM,
-   ipSAE, and RMSD against the ESMFold2 model), with MSAs fetched and reused
-   automatically.
-4. **Rank & select** — without a validator, designs retain their ESMFold2 ipTM
-   rank. With Protenix, final ranking combines ESMFold2 ipTM, scoped Protenix
-   ipTM/ipSAE, and target-aligned binder RMSD, then exports paired structures as
-   a clean shortlist.
+## Performance & hardware acceleration
 
-Campaigns run **in parallel across your GPUs — all of them by default, or a
-subset you choose with `--gpus` — and are fully resumable**: rerun the same
-command after an interruption and it picks up where it left off without repeating
-finished work. Operators who want the scheduling details (shard lifecycle,
-retries, heartbeats) can find them in the
-[CLI reference](guide/cli-reference.md#multi-gpu-execution).
+End-to-end steady-state timings measured on an **NVIDIA H200 (141 GB)** (CUDA
+12.8, PyTorch 2.11, `ESMFold2-Experimental-Cutoff2025`, `150` steps, `B=1`,
+mean over seeds `1–2` after seed-0 compilation warmup; Mol-1 measured
+sequentially with `batch_size=1`, `5` samples, `19` recycles, `200` steps, and
+`interface_v1` pose gating):
+
+| Workload | Baseline (`v1.1.0`, cuEquivariance) | Current (`ariax-formers` default) | Speedup | Peak allocated VRAM |
+| --- | --- | --- | --- | --- |
+| Miniprotein design (`PD-L1` + 80 aa, 195 aa) | `230.9 s / design` | **`91.3 s / design`** | **`2.53×`** | `52.4 → 39.9 GiB` (`22.6 GiB` w/ `AFM_DISABLE=1`) |
+| VHH design (`PD-L1` + caplacizumab, ~242 aa) | `246.3 s / design` | **`120.2 s / design`** | **`2.05×`** | `53.9 → 44.0 GiB` |
+| Mol-1 validation (`cf-af3 --model=mol1`) | — | **`3.0–3.7 s / candidate`** | — | — |
+
+Architectural speedups and memory reductions introduced since `v1.1.0`:
+
+- **[`ariax-formers`](https://github.com/cytokineking/ariax-formers) fused kernels (default):**
+  active by default (`ESMFOLD2_KERNEL_BACKEND`, `--kernel-backend`,
+  `campaign.kernel_backend`), replacing stock `ESMFold2` `folding_trunk` /
+  `confidence_head` triangle blocks and `ESMC-6B` `TransformerStack` blocks
+  with fused kernels; logs a warning if fallback occurs and cleanly honors
+  explicit opt-out (`--no-ariax-formers` or `AFM_DISABLE=1`).
+- **Distogram-only design steps (`FoldOutputMode.DISTOGRAM`):** skips structure
+  diffusion and `ConfidenceHead` on non-confidence optimization steps (`0..129`
+  of `150`), executing full structure sampling and confidence scoring only on
+  the final confidence tail (`130..149`) and critic evaluation.
+- **Target caching & zero-duplicate model residency:** computes and caches
+  static target template pair bias (`TemplateBiasCache`) and detached target
+  `ESMC-6B` embeddings (`TargetBinderESMCEncoderCache`) once per target, and
+  shares a single `ESMCForMaskedLM` and a single `ESMFold2ExperimentalModel`
+  across inversion, masked PLM loss, and critic scoring — eliminating duplicate
+  model weights in GPU and unified memory.
+- **Batched design, lean checkpoints & early exit:** flattened `B > 1` masked
+  PLM scoring (`--design-batch-size`), `topk`-based contact/hotspot losses,
+  constant-size `lean_v2` checkpoints paired with append-only JSONL telemetry,
+  late-window trajectory candidate harvesting (`harvest_extra_candidates`), and
+  configurable `early_exit` (`shadow` default; `safe` / `balanced` opt-in).
+- **Fast native Mol-1 validation across CUDA, Apple Silicon, and Cloud TPU:**
+  replaces Protenix as the default validator with compiled C++/CUDA/Metal
+  `cf-af3 --model=mol1` and vendored JAX/Pallas `mol1_tpu` (persistent HBM
+  weights and cached XLA executables), combining cached target-only MSAs,
+  Slot-0/Slot-1 templates, and `interface_v1` pose gating while keeping
+  Protenix V2 available as an optional secondary or standalone evaluator.
+
+See [Runtime & scaling](guide/runtime-and-scaling.md) for memory tiers,
+precision policies, kernel controls, and phase profiling with
+`scripts/benchmark_design_phases.py`.
 
 ## Quickstart
 
-> **Linux quickstart requirements:** a CUDA-capable NVIDIA GPU (80 GB strongly recommended) and a
-> Linux GPU host with Python 3.12. Tested on H100, H200, A100, and Blackwell
-> (RTX PRO 6000 Blackwell, B200, B300) GPUs with CUDA 12.8+. Full hardware,
-> disk, and installer detail in the [installation guide](guide/installation.md).
-> Mac users can follow the [Apple Silicon quickstart](#apple-silicon).
+### Linux / NVIDIA CUDA
 
-**1. Install** — clones ESM, builds isolated `uv` environments, installs the
-optional Protenix validation runtime, and preloads the common ESMFold2
-checkpoints (no `sudo`, no system Python changes):
+Requires an NVIDIA GPU (80 GB recommended; tested on A100, H100, H200, RTX PRO
+6000 Blackwell, B200, and B300 with CUDA 12.8+) and Python 3.12. See
+[Installation & requirements](guide/installation.md) for CUDA 13.0, Cloud TPU,
+and disk details.
+
+**1. Install** — creates an isolated `uv` environment, installs Biohub ESM,
+`ariax-formers`, the default Mol-1 validator (`cf-af3` + `mol1.int8.bin.zst`),
+and preloads `cutoff2025` and `fast-cutoff2025` checkpoints. Add
+`--with-protenix` to also install optional Protenix V2:
 
 ```bash
 git clone https://github.com/cytokineking/esmfold2-pipeline.git
@@ -132,11 +160,11 @@ cd esmfold2-pipeline
 source "$HOME/esmfold2/env.sh"
 ```
 
-**2. Confirm your setup** with one quick design (direct target sequence,
-`miniprotein` scaffold, fast model, 2 steps):
+**2. Verify the environment** with preflights and a 2-step GPU check:
 
 ```bash
 uv run esmfold2-pipeline check-env --esm-repo "$ESM_REPO"
+uv run esmfold2-pipeline check-mol1
 
 uv run esmfold2-pipeline launch \
   --target-name toy_target \
@@ -146,22 +174,11 @@ uv run esmfold2-pipeline launch \
   --out runs/gpu-check --esm-repo "$ESM_REPO" --gpu-id 0
 
 uv run esmfold2-pipeline status runs/gpu-check
-
-# Stable, versioned machine-readable status for automated clients
 uv run esmfold2-pipeline status runs/gpu-check --json
 ```
 
-This runs one real design end to end — model loading, design, folding, and
-scoring — to confirm your environment and GPU work. It is a quick check, not a
-production campaign.
-
-On a fresh machine, the first installer, preflight, launch, or Protenix
-validation run can spend several minutes downloading checkpoints, loading large
-weights, and compiling CUDA extensions before GPU utilization looks steady.
-Later runs against the same environment are much faster.
-
-**3. Run a real campaign.** `--gpus all` uses every visible GPU; pass
-`--gpus 0,1` or `--gpus 0-3` to select specific ones:
+**3. Run a production campaign.** Pass `--gpus all` to use every visible GPU or
+`--gpus 0,1` / `--gpus 0-3` for a subset:
 
 ```bash
 uv run esmfold2-pipeline launch \
@@ -172,25 +189,18 @@ uv run esmfold2-pipeline launch \
   --out runs/custom-antigen-n100 --esm-repo "$ESM_REPO" --gpus all
 ```
 
-For custom frameworks, conditioning overrides, or advanced loss settings, write
-a YAML config and `launch config.yaml` instead — see the
-[configuration reference](guide/configuration.md) and
-[`example_configs/`](example_configs/). `launch` writes the final metrics,
-shortlist, selected structure copies, and, when the YAML has a `validation`
-block, Protenix validation and analysis outputs. To resume, rerun the same YAML
-config or point `launch` at the existing campaign directory; if a different
-config points at the same output directory, `launch` rejects it instead of
-mixing runs. For YAML-free launches, resume with `launch runs/custom-antigen-n100`
-after the first command has created the campaign directory. For operator control
-over each stage, use the explicit `check` → `plan` → `run-multi` → `aggregate`
-→ `select` → `export` lifecycle in the
-[CLI reference](guide/cli-reference.md).
+For structural targets, custom frameworks, loss overrides, or validation
+settings, write a YAML config and run `launch config.yaml` — see
+[YAML configuration](guide/configuration.md) and
+[`example_configs/`](example_configs/). `launch` writes metrics, shortlist,
+selected structures, and (when `validation` is configured or `--validate-model`
+/ `--protenix` is passed) validation and ranking outputs. Resume any interrupted
+campaign by rerunning `launch config.yaml` or `launch runs/custom-antigen-n100`.
 
 ### Apple Silicon
 
-From the repository root (or extracted source archive), run these commands in
-a native arm64 terminal with `git` and `uv` installed. The installer sets up
-Python 3.12 and PyTorch/MPS. Allow about 25 GiB for the model cache on first use.
+In a native arm64 terminal with `git`, `uv`, and Xcode Command Line Tools
+installed:
 
 ```bash
 ./install-macos.sh
@@ -198,26 +208,24 @@ source "$HOME/esmfold2-mac/env.sh"
 esmfold2-pipeline launch example_configs/apple/pdl1-vhh.yaml --esm-repo "$ESM_REPO"
 ```
 
-This runs one 150-step PD-L1/VHH design and its final critic, writing results to
-`gpu_runs/apple-pdl1-vhh`. On a 128 GB M5 Max it took 22 min 22 s and peaked
-at 43.41 GiB of sampled Metal driver memory.
-
-For optional Protenix V2 validation, add `--protenix-data /path/to/protenix-data`
-to the installer command. That directory must contain `checkpoint/protenix-v2.pt`.
-The [Apple Silicon guide](guide/apple-silicon.md#install-and-exercise-protenix-v2)
-includes the validation command and template settings.
+`./install-macos.sh` sets up Python 3.12 with PyTorch/MPS, `ariax-formers`
+(best-effort), and the default Mol-1 Metal validator (`cf-af3` +
+`mol1.int8.bin.zst`; `--no-mol1` to skip, `--mol1-ref` to pin a specific
+`sokrypton/colabfold-metal` ref). Add `--protenix-data /path/to/protenix-data`
+for optional Protenix V2 validation. See the
+[Apple Silicon guide](guide/apple-silicon.md) for memory settings and Metal
+status.
 
 ## Design modalities
 
-One campaign surface covers three binder types. `num_designs` is always the
-total candidate count; for antibody scaffolds it is split round-robin across the
-chosen frameworks.
+`num_designs` is always the total candidate count; antibody campaigns distribute
+candidates round-robin across the selected frameworks.
 
-| Scaffold | What it designs | Frameworks |
+| Scaffold | Description | Frameworks |
 | --- | --- | --- |
-| `miniprotein` | De novo miniprotein binders, length-sampled | n/a |
-| `scfv` | scFv binders on a clinical VH-linker-VL framework | [panel ↗](src/esmfold2_pipeline/frameworks/scfv/README.md) |
-| `vhh` | Single-domain (VHH / nanobody) binders | [panel ↗](src/esmfold2_pipeline/frameworks/vhh/README.md) |
+| `miniprotein` | De novo miniprotein binders (default length `65-150`) | n/a |
+| `scfv` | scFv binders on clinical VH–linker–VL frameworks | [panel ↗](src/esmfold2_pipeline/frameworks/scfv/README.md) |
+| `vhh` | Single-domain VHH / nanobody binders | [panel ↗](src/esmfold2_pipeline/frameworks/vhh/README.md) |
 
 <details>
 <summary><b>Structure target with hotspots (miniprotein)</b></summary>
@@ -232,8 +240,7 @@ uv run esmfold2-pipeline launch \
   --out runs/il2rb-hotspot-n100 --esm-repo "$ESM_REPO" --gpus all
 ```
 
-Hotspots steer designs toward an epitope and gate the final selection. Details:
-[Structure targets & hotspots](guide/structure-targets.md).
+Details: [Structure targets & hotspots](guide/structure-targets.md).
 </details>
 
 <details>
@@ -248,8 +255,7 @@ uv run esmfold2-pipeline launch \
   --out runs/custom-antigen-scfv-n300 --esm-repo "$ESM_REPO" --gpus all
 ```
 
-`--frameworks all` round-robins across every bundled framework. Use
-`--frameworks trastuzumab,atezolizumab` for a subset.
+Pass `--frameworks trastuzumab,atezolizumab` for a subset.
 </details>
 
 <details>
@@ -264,98 +270,64 @@ uv run esmfold2-pipeline launch \
   --out runs/custom-antigen-vhh-n300 --esm-repo "$ESM_REPO" --gpus all
 ```
 
-VHH reuses the antibody framework-template path and reports designed CDRs as
-heavy-chain columns. VHH and scFv campaigns default to the Mosaic-style
-`mosaic_cdr` contact mode, replacing the legacy whole-binder target attraction
-with a CDR-scoped contact loss. Add
-`--mosaic-framework-contact-penalty-weight` only when you explicitly want to
-discourage framework-mediated target contacts; `1.0` is a reasonable starting
-weight for that penalty.
+scFv and VHH campaigns default to `mosaic_cdr` contact mode; add
+`--mosaic-framework-contact-penalty-weight 1.0` to discourage framework-mediated
+target contacts.
 </details>
 
 ## Results
 
-Why a second model helps. Each point below is one design from an example
-campaign targeting the **KRAS-G12C peptide VVVGACGVGK presented by HLA-A\*11:01**,
-with the peptide set as the design hotspot (100 designs each, `fast-cutoff2025`):
-**ESMFold2 (design-time) ipTM vs Protenix (independent validator) ipTM, colored
-by binder Cα RMSD between the two predicted complexes** (after aligning on the
-MHC).
-
-Confidence from both models is strongest evidence when it is coupled to low
-RMSD (bright); high ipTM from one model alone does not guarantee the same binding
-pose. Agreement between an in-house design model and an independent structure
-predictor is therefore a hit-selection signal that neither score gives on its
-own. Validator-rejected designs are marked with red rings.
+Independent structure validation filters out high-confidence design poses that
+fail to refold into the same binding interface. Below are designs against
+**KRAS-G12C peptide VVVGACGVGK presented by HLA-A\*11:01** (peptide set as
+hotspot, 100 designs each, `fast-cutoff2025`), plotting ESMFold2 ipTM against
+independent validator ipTM, colored by target-aligned binder Cα RMSD (validator
+rejections circled in red). High confidence from both models coupled to low RMSD
+isolates consistent binding poses.
 
 | Miniprotein | VHH |
 | :---: | :---: |
-| ![Miniprotein: ESMFold2 ipTM vs Protenix ipTM, colored by binder RMSD](assets/miniprotein_iptm_correlation.png) | ![VHH: ESMFold2 ipTM vs Protenix ipTM, colored by binder RMSD](assets/vhh_iptm_correlation.png) |
-| Design and validation ipTM correlate (Pearson r≈0.72); the brightest, lowest-RMSD designs concentrate in the high-confidence corner. | Same pattern for VHH — the high-confidence corner is tightly aligned (the brightest designs converge on the native pose). |
+| ![Miniprotein: ESMFold2 ipTM vs validator ipTM, colored by binder RMSD](assets/miniprotein_iptm_correlation.png) | ![VHH: ESMFold2 ipTM vs validator ipTM, colored by binder RMSD](assets/vhh_iptm_correlation.png) |
 
 ## Ranking
 
-The pipeline keeps pre-validation selection separate from final hit ranking:
+Selection and final hit ranking are separate stages:
 
-- **Without an evaluator**, `rank` is the ESMFold2 selection order: scoped
-  binder-target ipTM first, followed by the relevant distogram contact proxy.
-- **With an evaluator**, `selection_rank` preserves that ESMFold2 order and
-  determines which designs are sent to validation. `final_rank` is calculated
-  after validation and is the rank used in `ranked_results/top_ranked/`
-  filenames. The compact CSV exposes these as `esmfold2_rank` and `rank`, with
-  `validator_rank` showing the evaluator-only confidence order between them.
+- **Without validation**, designs rank by scoped ESMFold2 binder-target ipTM
+  (then distogram contact proxy).
+- **With validation**, `selection_rank` (`esmfold2_rank` in
+  `combined_ranking.csv`) records the ESMFold2 order used to admit candidates.
+  `final_rank` (`rank`) is computed by `analyze` after validation and prefixes
+  paired structures in `ranked_results/top_ranked/`.
 
-By default, final-ranking eligibility requires a completed, passing validator
-result, the required scoped confidence metrics, and target-aligned binder Cα
-RMSD at or below **2.5 Å**. `combined_ranking.csv` contains only eligible
-designs. Ineligible rows remain available in `ranking_diagnostics.csv`, with
-`ranking_exclusion_reason` explaining why.
-
-For eligible designs, the default consensus rank is:
+For **Mol-1** (default, `interface_v1` pose gating with `ib_rmsd <= 2.5 Å`,
+`epitope_rmsd <= 2.5 Å`, `fnat >= 0.50`), `analysis.ranking.mode: auto` uses
+**`consensus_v2`**:
 
 ```text
-evaluator_score = sqrt(validator_iptm * validator_ipsae)
-
-confidence_score =
-    esmfold2_iptm^0.50
-  * validator_iptm^0.25
-  * validator_ipsae^0.25
-
-agreement_score = exp(-0.5 * (binder_rmsd / 2.5)^2)
-
-final_score = confidence_score^0.90 * agreement_score^0.10
+evaluator_score  = sqrt(validator_iptm * validator_ipsae)
+confidence_score = esmfold2_iptm^0.50 * validator_iptm^0.25 * validator_ipsae^0.25
+agreement_score  = (
+    exp(-0.5 * (ib_rmsd / scale)^2)
+  * exp(-0.5 * (epitope_rmsd / scale)^2)
+  * fnat
+)^(1/3)
+final_score      = confidence_score^(1 - rmsd_weight) * agreement_score^rmsd_weight
 ```
 
-If ipSAE is unavailable and was not required by a validation threshold, scoped
-validator ipTM is used alone for `evaluator_score`. `pareto_front` reports
-non-dominated ESMFold2/evaluator confidence tiers for inspection; it is not a
-hidden sort key. The deterministic final order is eligibility, `final_score`,
-lower RMSD, evaluator score, and ESMFold2 ipTM.
-
-Configure the gate and RMSD contribution in YAML:
-
-```yaml
-analysis:
-  top_k: 100
-  ranking:
-    mode: auto
-    max_binder_rmsd_angstrom: 2.5
-    rmsd_weight: 0.10
-```
-
-Set `rmsd_weight: 0` for gate-only behavior. Set both
-`max_binder_rmsd_angstrom: null` and `rmsd_weight: 0` to make RMSD optional.
-Existing completed campaigns can be reranked without rerunning either model:
+For **Protenix-only** campaigns, `mode: auto` uses `consensus`, where
+`agreement_score = exp(-0.5 * (binder_rmsd / scale)^2)` with default
+`max_binder_rmsd_angstrom: 2.5` and `rmsd_weight: 0.10`. Eligible designs land
+in `ranked_results/combined_ranking.csv`; every analyzed row (including
+exclusions and secondary evaluator scores when dual evaluators run) is preserved
+in `ranked_results/ranking_diagnostics.csv`. Rerank any completed campaign
+without refolding:
 
 ```bash
 uv run esmfold2-pipeline analyze /path/to/campaign --top-k 100
 ```
 
 ## Output at a glance
-
-Every campaign is a self-contained directory: designed structures, metrics
-tables, the ranked shortlist, and (when enabled) validation results, all in one
-place.
 
 <details>
 <summary>Campaign directory tree</summary>
@@ -364,89 +336,92 @@ place.
 campaign/
   config.yaml
   resolved_config.yaml
-  campaign.sqlite
+  campaign.sqlite              # SQLite schema v6 ledger
   target/                      # structure-derived targets only
   logs/
     design_workers/
     validation_workers/
+    telemetry/                 # per-candidate step telemetry JSONL
   esmfold2/
     structures/                # predicted complex PDBs
     metrics_all.csv            # aggregate
     selected_designs.csv       # select
     selected_structures/       # export
   validation/
-    protenix_v2/
+    mol_1/                     # default Mol-1 validation outputs
       validation_results.csv
+      structure_samples.csv
+      validation_summary.json
+    protenix_v2/               # present when optional Protenix V2 is run
   ranked_results/
     combined_ranking.csv
     ranking_diagnostics.csv
+    ranking_summary.json
+    plots/
     top_ranked/
       esmfold2/                # rank0001_<candidate>_esmfold2.pdb …
-      protenix_v2/             # rank0001_<candidate>_protenix_v2.cif …
+      mol_1/                   # rank0001_<candidate>_mol_1.cif …
 ```
 
-Full annotated tree and per-file notes: [Output layout](guide/outputs.md).
+Full tree and column schemas: [Output layout](guide/outputs.md).
 </details>
 
-Run `status` any time to reconcile the database against expected artifacts; it
-exits nonzero and reports the issue if anything is missing or untracked.
-
-`status --json` emits schema version 1 with campaign state, per-table status
-counts, validation/MSA state, expected final artifacts, terminal failures, and
-reconciliation issues. Consumers should use this contract instead of scraping
-the human-readable status output.
-
-`campaign.sqlite` is a live local database and must never be copied while open.
-External checkpoint managers should use Python's `sqlite3.Connection.backup()`
-to a temporary database on the same host, close both connections, require
-`PRAGMA integrity_check = ok`, and only then atomically promote and upload the
-backup. WAL/SHM files are not portable checkpoints.
+Run `status` to reconcile SQLite against expected artifacts (`status --json`
+emits the versioned schema v1 contract for automation). Never copy a live
+`campaign.sqlite` directly; snapshot it with Python's
+`sqlite3.Connection.backup()` and verify `PRAGMA integrity_check = ok`.
 
 ## Documentation
 
 | Guide | What's inside |
 | --- | --- |
-| [Installation & requirements](guide/installation.md) | Hardware, disk, installer flags, model preload, Protenix runtime. |
-| [YAML configuration reference](guide/configuration.md) | Every config field, frameworks, analysis ranking, recommended defaults. |
-| [CLI reference](guide/cli-reference.md) | All commands and flags, multi-GPU execution, resume recovery, dev checks. |
-| [Structure targets & hotspots](guide/structure-targets.md) | Target modes, hotspots, indexing, distogram conditioning. |
-| [Optional Protenix validation](guide/validation.md) | Post-critic validation, consensus ranking, and reranking. |
-| [Runtime & scaling](guide/runtime-and-scaling.md) | Preprint scale, compute estimates, campaign progression. |
-| [Output layout](guide/outputs.md) | Campaign tree, rank field semantics, and per-file notes. |
-| [Machine image build](deploy/image/README.md) | Reproducible bootstrap, manifests, and GPU qualification. |
+| [Installation & requirements](guide/installation.md) | Linux/CUDA, Apple Silicon, Cloud TPU, Mol-1 + `ariax-formers`, optional Protenix V2. |
+| [YAML configuration](guide/configuration.md) | Full YAML schema: `target`, `binder`, `campaign`, `loss`, `validation`, `analysis`. |
+| [CLI reference](guide/cli-reference.md) | Every subcommand, flag, multi-GPU/TPU execution, and resume recovery. |
+| [Structure targets & hotspots](guide/structure-targets.md) | Target modes, hotspots, Mosaic CDR targeting, indexing, distogram conditioning. |
+| [Structural validation](guide/validation.md) | Default Mol-1 (`cf-af3` / `mol1_tpu`), `interface_v1` pose gating, optional Protenix V2, consensus ranking. |
+| [Runtime & scaling](guide/runtime-and-scaling.md) | Multi-GPU/TPU workers, `ariax-formers`, design-loop optimizations, memory tiers, profiling. |
+| [Output layout](guide/outputs.md) | Directory tree, CSV/JSON columns, SQLite schema v6, lean checkpoints and telemetry. |
+| [Apple Silicon](guide/apple-silicon.md) | Native PyTorch/MPS setup, memory/precision tuning, and Mol-1 Metal status. |
+| [Machine image build](deploy/image/README.md) | Reproducible Ubuntu GPU bootstrap, SBOM/manifests, and qualification. |
 
 ## Current limitations
 
-- Direct `target.sequence` input supports one target chain; use
+- Direct `target.sequence` input supports a single target chain; use
   `target.structure` for multichain targets.
-- Exactly one critic per campaign.
-- `select` does not yet compute or filter on pI (apply the preprint's minibinder
-  pI > 6.0 filter externally for now — see [runtime & scaling](guide/runtime-and-scaling.md)).
-- Protenix validation covers miniprotein, VHH, and built-in scFv campaigns with
-  bundled structural templates; custom scFv frameworks need explicit
-  structural-template or paired VH/VL MSA support.
-- Local GPU execution is the supported path; cloud execution is not the primary
-  interface.
+- Exactly one ESMFold2 critic per campaign.
+- `select` does not compute or filter on isoelectric point (pI); apply a
+  minibinder `pI > 6.0` filter externally when desired.
+- Mol-1 validates miniprotein, VHH, and scFv campaigns (bundled or custom
+  CDR-stripped templates). Optional Protenix V2 requires bundled structural
+  templates for scFv and does not support scFv binder MSAs.
+- Design execution runs on NVIDIA CUDA GPUs and Apple Silicon MPS; Cloud TPU
+  execution currently covers Mol-1 structural validation (`mol1_tpu`).
 
 ## License
 
-Source-available under the **Elastic License 2.0** (`Elastic-2.0`). It permits
-royalty-free commercial use,
-including internal pharma/biotech research, development, production, and
-deployment on your own hardware or cloud. The main restriction: you may not
-provide the software (or a service exposing a substantial set of its
-functionality) to third parties as a hosted or managed service without an
-agreement from the copyright holder. See [LICENSE](LICENSE).
-The Mac projection optimization adapts [esmfold2-mlx](https://github.com/abhi0raj/esmfold2-mlx)
-under its [MIT license](src/esmfold2_pipeline/notices/esmfold2-mlx-LICENSE.txt).
-The optional Mac validator uses the Protenix fork under its
-[Apache-2.0 license and third-party notices](https://github.com/cytokineking/Protenix/blob/d85b7baa597aaf002656fecd427523ba3abca8fa/LICENSE).
+`esmfold2-pipeline` is licensed under the **Ariax Bio Source-Available License
+1.2 (`LicenseRef-AriaxBio-SAL-1.2`)** — see [LICENSE](LICENSE). Academic,
+non-commercial, and qualifying internal commercial research (as well as
+qualifying contract research / consulting under Section 3(ii)) are permitted,
+and Ariax Bio makes no claim on your generated Outputs (sequences, structures,
+scores, or molecules). Execution Services and restricted Commercial Offerings
+require a separate signed commercial license (`licensing@ariax.bio`).
+
+- **Third-party notices:** [LICENSES/THIRD_PARTY_NOTICES.md](LICENSES/THIRD_PARTY_NOTICES.md)
+- **AI agent & provider policy:** [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md)
+- **Policy rationale:** [docs/AI_POLICY_RATIONALE.md](docs/AI_POLICY_RATIONALE.md)
 
 ## Built on
 
-- **[Biohub ESM](https://github.com/Biohub/esm)** — the ESMFold2 model/runtime
-  and the binder-design cookbook tutorial this pipeline is derived from.
-- **[cytokineking/Protenix](https://github.com/cytokineking/Protenix)** — the
-  template-capable Protenix fork used for optional structural validation.
-- scFv framework provenance:
+- **[Biohub ESM](https://github.com/Biohub/esm)** — ESMFold2 model runtime and
+  binder-design method.
+- **[cytokineking/ariax-formers](https://github.com/cytokineking/ariax-formers)**
+  — fused ESMFold2/ESMC attention and triangle kernels.
+- **[molence/Mol-1](https://github.com/molence/Mol-1)** &
+  **`sokrypton/colabfold-{cuda,metal,cpp}`** — default native structure
+  validation (`cf-af3 --model=mol1`) and Cloud TPU `mol1_tpu` execution.
+- **[cytokineking/Protenix](https://github.com/cytokineking/Protenix)** —
+  template-capable Protenix fork for optional secondary validation.
+- **scFv framework provenance:**
   [Thera-SAbDab](https://opig.stats.ox.ac.uk/webapps/sabdab-sabpred/therasabdab/search/?all=true).

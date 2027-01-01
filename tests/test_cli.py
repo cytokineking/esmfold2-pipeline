@@ -274,6 +274,8 @@ class CliTest(unittest.TestCase):
         with patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "-1"}):
             result = _run_cli(
                 "validate-check-env",
+                "--model",
+                "protenix-v2",
                 "--gpu-id",
                 "0",
             )
@@ -1853,7 +1855,12 @@ validation:
             finally:
                 conn.close()
 
-            result = _run_cli("validate-plan", campaign_dir)
+            result = _run_cli(
+                "validate-plan",
+                campaign_dir,
+                "--validate-model",
+                "protenix-v2",
+            )
 
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(
@@ -1982,7 +1989,12 @@ validation:
             self.assertEqual(_run_cli("plan-mock", campaign_dir).returncode, 0)
             self.assertEqual(_run_cli("run-mock", campaign_dir).returncode, 0)
             self.assertEqual(
-                _run_cli("validate-plan", campaign_dir).returncode,
+                _run_cli(
+                    "validate-plan",
+                    campaign_dir,
+                    "--validate-model",
+                    "protenix-v2",
+                ).returncode,
                 0,
             )
 
@@ -2266,6 +2278,51 @@ output: {campaign_dir}
                 )
             )
 
+    def test_validate_worker_only_claims_the_active_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            campaign_dir = root / "campaign"
+            fake_protenix = _write_cli_fake_protenix(root)
+            self.assertEqual(_run_cli("plan-mock", campaign_dir).returncode, 0)
+            self.assertEqual(_run_cli("run-mock", campaign_dir).returncode, 0)
+            options = [
+                "--validate-model", "protenix-v2",
+                "--protenix-command", f"{sys.executable} {fake_protenix}",
+                "--n-sample", "1",
+            ]
+            previous = _run_cli(
+                "validate-plan", campaign_dir, *options, "--seeds", "101"
+            )
+            self.assertEqual(previous.returncode, 0, previous.stderr)
+
+            conn = sqlite3.connect(campaign_dir / "campaign.sqlite")
+            try:
+                (old_id,) = conn.execute(
+                    "SELECT validation_id FROM validation_tasks"
+                ).fetchone()
+                result = _run_cli(
+                    "validate", campaign_dir, *options,
+                    "--seeds", "202",
+                    "--gpus", "0",
+                    "--poll-interval", "0.1",
+                    "--skip-msa-plan",
+                    "--skip-msa-run",
+                )
+                tasks = conn.execute(
+                    "SELECT validation_id, status, attempt_count FROM validation_tasks"
+                ).fetchall()
+            finally:
+                conn.close()
+
+            self.assertIn((old_id, "pending", 0), tasks)
+            self.assertEqual(
+                [(state, count) for task_id, state, count in tasks if task_id != old_id],
+                [("completed", 1)],
+            )
+            # The campaign-wide completion check still sees the older pending task.
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("validation_tasks pending=1", result.stdout)
+
     def test_validate_wrapper_uses_cli_msa_overrides_for_prefetch(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -2307,6 +2364,249 @@ output: {campaign_dir}
             self.assertIn("completed_msa_jobs: 1", result.stdout)
             self.assertIn("validation_model: protenix-v2", result.stdout)
             self.assertIn("completed validation tasks: 1", result.stdout)
+
+    def test_check_mol1_and_validate_check_env_dispatch(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from esmfold2_pipeline.validation import Mol1EnvCheck, ProtenixEnvCheck
+
+        parser = cli_module.build_parser()
+        mol1_ok = Mol1EnvCheck(ok=True, checks={"cf_af3_binary": "/opt/bin/cf-af3"}, errors=[])
+        mol1_fail = Mol1EnvCheck(ok=False, checks={"cf_af3_binary": None}, errors=["cf-af3 not found"])
+        px_ok = ProtenixEnvCheck(ok=True, checks={"command": ["python"]}, errors=[])
+
+        args = parser.parse_args(["check-mol1", "--cf-af3-bin", "/opt/bin/cf-af3", "--weights-dir", "/opt/weights", "--gpu-id", "0", "--expected-sha256", "abc123", "--json"])
+        with patch.object(cli_module, "check_mol1_environment", return_value=mol1_ok) as m_ok:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(args.func(args), 0)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+        self.assertEqual((str(m_ok.call_args.kwargs["cf_af3_binary"]), m_ok.call_args.kwargs["expected_sha256"]), ("/opt/bin/cf-af3", "abc123"))
+        with patch.object(cli_module, "check_mol1_environment", return_value=mol1_fail):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(args.func(args), 1)
+        self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+        for argv, expected, ret in (
+            (["validate-check-env", "--json"], "mol-1", mol1_ok),
+            (["validate-check-env", "--model", "protenix-v2"], "protenix-v2", px_ok),
+            (["validate-check-env", "--protenix-root", "/tmp/protenix"], "protenix-v2", px_ok),
+        ):
+            with patch.object(cli_module, "check_validation_environment", return_value=ret) as chk:
+                a = parser.parse_args(argv)
+                self.assertEqual(a.func(a), 0)
+            self.assertEqual(chk.call_args.args[0], expected)
+
+    def test_validate_plan_mol1_default_scfv_and_dual_protenix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            campaign_dir = Path(tmpdir) / "campaign"
+            self.assertEqual(_run_cli("plan-mock", campaign_dir).returncode, 0)
+            self.assertEqual(_run_cli("run-mock", campaign_dir).returncode, 0)
+            with sqlite3.connect(campaign_dir / "campaign.sqlite") as conn:
+                conn.execute(
+                    "UPDATE candidates SET design_metrics_json = ?",
+                    (json.dumps({"target_name": "mock_target", "binder_scaffold": "scfv", "binder_type": "scfv", "binder_chain_id": "B"}),),
+                )
+            # Mol-1 default allows scFv without template; with a builtin framework, --protenix adds protenix-v2.
+            res1 = _run_cli("validate-plan", campaign_dir)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("validation_model: mol-1", res1.stdout)
+            with sqlite3.connect(campaign_dir / "campaign.sqlite") as conn:
+                conn.execute(
+                    "UPDATE candidates SET design_metrics_json = ?",
+                    (json.dumps({"target_name": "mock_target", "binder_scaffold": "scfv", "binder_type": "scfv", "framework": "anifrolumab_framework_vhvl", "framework_source": "builtin", "binder_chain_id": "B"}),),
+                )
+            res2 = _run_cli(
+                "validate-plan", campaign_dir, "--protenix", "--mol1-samples", "3", "--mol1-recycles", "7",
+                "--mol1-steps", "50", "--mol1-no-fp8", "--no-pose-gate", "--max-ib-rmsd", "3.5",
+                "--max-epitope-rmsd", "4.0", "--min-fnat", "0.35", "--mol1-batch-size", "2", "--mol1-memory-gb", "32",
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("additional_validation_model: protenix-v2", res2.stdout)
+            with sqlite3.connect(campaign_dir / "campaign.sqlite") as conn:
+                models = sorted({r[0] for r in conn.execute("SELECT model_name FROM validation_tasks")})
+            self.assertEqual(models, ["mol-1", "protenix-v2"])
+
+    def test_validate_run_dispatch_and_worker_arg_forwarding(self) -> None:
+        from esmfold2_pipeline.validation import Mol1ValidationRunResult, ProtenixValidationRunResult
+
+        parser = cli_module.build_parser()
+        m1_res = Mol1ValidationRunResult(1, 5, 0, 0, 0, False)
+        px_res = ProtenixValidationRunResult(1, 1, 0, 0, 0, False)
+        order: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cdir = Path(tmpdir) / "campaign"
+            cdir.mkdir()
+            for argv, exp_order in (
+                (["validate-run", str(cdir), "--no-validation-preflight", "--mol1-samples", "2", "--mol1-no-fp8", "--no-pose-gate", "--mol1-timeout-seconds", "123"], ["mol-1"]),
+                (["validate-run", str(cdir), "--validate-model", "protenix-v2", "--no-validation-preflight"], ["protenix-v2"]),
+                (["validate-run", str(cdir), "--protenix", "--no-validation-preflight"], ["mol-1", "protenix-v2"]),
+            ):
+                order.clear()
+                with (
+                    patch.object(cli_module, "run_local_mol1_validation", side_effect=lambda *a, **kw: (order.append("mol-1") or m1_res)) as r_m1,
+                    patch.object(cli_module, "run_local_protenix_validation", side_effect=lambda *a, **kw: (order.append("protenix-v2") or px_res)),
+                ):
+                    a = parser.parse_args(argv)
+                    self.assertEqual(a.func(a), 0)
+                    self.assertEqual(order, exp_order)
+                    if "--mol1-samples" in argv:
+                        cfg = r_m1.call_args.kwargs["config"]
+                        self.assertEqual((cfg.samples, cfg.no_fp8, cfg.pose_gate_enabled, cfg.timeout_seconds), (2, True, False, 123))
+
+            with patch.object(cli_module, "run_mock_validation", return_value=types.SimpleNamespace(completed_tasks=1, recorded_structures=2, skipped_no_pending=False)) as r_mock:
+                a = parser.parse_args(["validate-run", str(cdir), "--mock"])
+                self.assertEqual(a.func(a), 0)
+                r_mock.assert_called_once()
+
+        w_args = cli_module._validation_worker_args(
+            cli_module._with_validation_yaml_defaults(
+                parser.parse_args([
+                    "validate-run-multi", "/tmp/c", "--gpus", "0,1", "--protenix", "--cf-af3-bin", "/opt/cf-af3",
+                    "--mol1-weights-dir", "/opt/mol1", "--mol1-samples", "3", "--mol1-recycles", "9",
+                    "--mol1-steps", "80", "--mol1-no-fp8", "--no-pose-gate", "--max-ib-rmsd", "3.0",
+                    "--max-epitope-rmsd", "2.8", "--min-fnat", "0.4", "--mol1-batch-size", "2",
+                    "--mol1-memory-gb", "48", "--mol1-timeout-seconds", "600",
+                ]),
+                mode="run",
+            )
+        )
+        for tok in ("--validate-model", "mol-1", "--protenix", "--cf-af3-bin", "/opt/cf-af3", "--mol1-samples", "3", "--mol1-no-fp8", "--no-pose-gate", "--mol1-timeout-seconds", "600"):
+            self.assertIn(tok, w_args)
+
+    def test_mol1_smoke_yamls_dual_yaml_optimization_and_relative_paths(self) -> None:
+        from esmfold2_pipeline.config import check_campaign_config, load_campaign_config, parse_validation_config
+        from esmfold2_pipeline.planning import plan_campaign
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target_path = root / "target.pdb"
+            _write_cli_test_pdb(target_path)
+            for scaffold, binder_block in (("miniprotein", "  length: 60-80"), ("vhh", "  framework: caplacizumab"), ("scfv", "  framework: trastuzumab_framework_vhvl")):
+                p = root / f"{scaffold}.yaml"
+                p.write_text(
+                    f"target:\n  name: smoke_{scaffold}\n  structure: {target_path}\n  chains: [A]\n  structure_indexing: auth_seq_id\n  hotspots: 'A:2'\n  conditioning:\n    mode: distogram\n"
+                    f"binder:\n  scaffold: {scaffold}\n{binder_block}\n"
+                    f"campaign:\n  num_designs: 1\n  inversion_model: fast\n  critics: [fast]\n  steps: 1\n"
+                    f"validation:\n  model: mol-1\n  top_k: all\n  require_hotspot_contact: never\n"
+                    f"  mol1:\n    use_template: true\n    seeds: [101]\n    samples: 1\n    steps: 1\n    recycles: 1\n    timeout_seconds: 900\n"
+                    f"  msa:\n    use_msa: false\n    target: none\n    binder: auto\noutput: {root / f'out-{scaffold}'}\n"
+                )
+                self.assertTrue(check_campaign_config(p).ok)
+                loaded = load_campaign_config(p)
+                assert loaded.validation is not None
+                self.assertEqual((loaded.validation.model, loaded.validation.mol1.samples, loaded.validation.use_msa), ("mol-1", 1, False))
+
+            # Optimization fields + relative Mol-1 path normalization + resolved_config default omission
+            cfg_dir = root / "cfg"
+            (cfg_dir / "bin").mkdir(parents=True)
+            (cfg_dir / "weights" / "mol1").mkdir(parents=True)
+            (cfg_dir / "bin" / "cf-af3").write_text("#!/bin/sh\n")
+            cfg_path = cfg_dir / "config.yaml"
+            out_dir = root / "out_rel"
+            cfg_path.write_text(
+                f"target:\n  name: ctla4\n  sequence: GGGG\nbinder:\n  scaffold: miniprotein\n"
+                f"campaign:\n  num_designs: 1\n  steps: 1\n  kernel_backend: ariax_formers\n  early_exit_mode: safe\n  design_batch_size: 4\n  harvest_extra_candidates: 2\n"
+                f"validation:\n  model: mol-1\n  mol1:\n    cf_af3_binary: bin/cf-af3\n    weights_dir: weights/mol1\n    seeds: [101]\n    use_template: false\n    pose_gate: false\n"
+                f"  protenix:\n    enabled: true\n    seeds: [202]\n    use_template: true\n    n_sample: 2\noutput: {out_dir}\n"
+            )
+            cfg = load_campaign_config(cfg_path)
+            self.assertEqual((cfg.kernel_backend, cfg.early_exit_mode, cfg.design_batch_size, cfg.harvest_extra_candidates), ("ariax", "safe", 4, 2))
+            assert cfg.validation is not None
+            self.assertEqual(cfg.validation.resolved_validation_models(), ("mol-1", "protenix-v2"))
+            self.assertEqual(cfg.validation.mol1.cf_af3_binary, str((cfg_dir / "bin" / "cf-af3").resolve()))
+            plan_campaign(cfg_path)
+            res_yaml = yaml.safe_load((out_dir / "resolved_config.yaml").read_text())
+            self.assertEqual(res_yaml["validation"]["mol1"]["weights_dir"], str((cfg_dir / "weights" / "mol1").resolve()))
+
+            self.assertEqual(parse_validation_config({"protenix": {"enabled": True}}).resolved_validation_models(), ("mol-1", "protenix-v2"))
+            self.assertEqual(parse_validation_config({"protenix": {"enabled": False}}).resolved_validation_models(), ("mol-1",))
+            self.assertEqual(parse_validation_config({"protenix": {"use_template": True}}).model, "protenix-v2")
+
+            # --protenix + --protenix-python keeps mol-1 primary; --protenix-python alone selects protenix-v2
+            parser = cli_module.build_parser()
+            m_dual = cli_module._with_validation_yaml_defaults(parser.parse_args(["validate-plan", str(root), "--protenix", "--protenix-python", "/opt/ptx/bin/python"]), mode="plan")
+            self.assertEqual(cli_module._resolved_validation_models_from_args(m_dual), ("mol-1", "protenix-v2"))
+            m_leg = cli_module._with_validation_yaml_defaults(parser.parse_args(["validate-plan", str(root), "--protenix-python", "/opt/ptx/bin/python"]), mode="plan")
+            self.assertEqual(cli_module._resolved_validation_models_from_args(m_leg), ("protenix-v2",))
+
+            # --no-ariax-formers sets AFM_DISABLE=1 opt-out and rejects conflicting --kernel-backend ariax
+            opt_out = parser.parse_args(["run", str(root), "--no-ariax-formers"])
+            self.assertEqual(cli_module._design_optimization_env_overrides(opt_out), {"AFM_DISABLE": "1"})
+            conflict = parser.parse_args(["run", str(root), "--no-ariax-formers", "--kernel-backend", "ariax"])
+            with self.assertRaises(ValueError):
+                cli_module._design_optimization_env_overrides(conflict)
+
+    def test_dual_evaluator_preserves_mol1_settings_through_lifecycle_and_workers(self) -> None:
+        from esmfold2_pipeline.validation import Mol1ValidationRunResult, ProtenixValidationRunResult
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cdir = Path(tmpdir) / "campaign"
+            cdir.mkdir()
+            (cdir / "config.yaml").write_text(
+                "validation:\n  model: mol-1\n  mol1:\n    seeds: [987, 654]\n    use_template: false\n    samples: 2\n"
+                "  protenix:\n    enabled: true\n    seeds: [202]\n    use_template: true\n    n_sample: 3\n"
+            )
+            parser = cli_module.build_parser()
+            ok_m1, ok_px = Mol1ValidationRunResult(1, 2, 0, 0, 0, False), ProtenixValidationRunResult(1, 3, 0, 0, 0, False)
+
+            # Lifecycle execution preserves per-model seeds/templates and passes active_validation_config_hashes.
+            lc_args = parser.parse_args(["validate", str(cdir), "--no-validation-preflight", "--skip-msa-plan", "--skip-msa-run"])
+            with (
+                patch.object(cli_module, "plan_validation_tasks", side_effect=lambda *_a, config, **_kw: types.SimpleNamespace(model_name=config.model_name, validation_config_hash=f"hash-{config.model_name}", candidate_count=1, selected_count=1, created_count=1, existing_count=0)),
+                patch.object(cli_module, "run_local_mol1_validation", return_value=ok_m1) as run_m1,
+                patch.object(cli_module, "run_local_protenix_validation", return_value=ok_px) as run_px,
+                patch.object(cli_module, "_validation_lifecycle_error", return_value=None),
+                patch.object(cli_module, "report_validation", return_value=types.SimpleNamespace(model_reports=[], task_rows=0, structure_rows=0)) as m_rep,
+                patch.object(cli_module, "analyze_campaign", return_value=types.SimpleNamespace(combined_ranking_csv=cdir / "r.csv", diagnostics_csv=cdir / "d.csv", summary_json=cdir / "s.json", top_ranked_dir=cdir / "t", ranked_count=0, diagnostic_count=0, copied_designs=0)) as m_ana,
+            ):
+                self.assertEqual(cli_module._run_validation_lifecycle(lc_args), 0)
+            self.assertEqual((run_m1.call_args.kwargs["config"].seeds, run_m1.call_args.kwargs["config"].use_template), ((987, 654), False))
+            self.assertEqual((run_px.call_args.kwargs["config"].seeds, run_px.call_args.kwargs["config"].use_template), ((202,), "true"))
+            exp_hashes = {"mol-1": "hash-mol-1", "protenix-v2": "hash-protenix-v2"}
+            self.assertEqual((m_rep.call_args.kwargs["active_validation_config_hashes"], m_ana.call_args.kwargs["active_validation_config_hashes"]), (exp_hashes, exp_hashes))
+
+            # Multi-worker args do NOT leak Protenix seeds/use_template; child worker restores per-model YAML settings.
+            w_args = cli_module._validation_worker_args(
+                cli_module._with_validation_yaml_defaults(parser.parse_args(["validate-run-multi", str(cdir), "--gpus", "0,1", "--no-validation-preflight"]), mode="run")
+            )
+            self.assertNotIn("--seeds", w_args)
+            self.assertNotIn("--use-template", w_args)
+            with (
+                patch.object(cli_module, "run_local_mol1_validation", return_value=ok_m1) as w_m1,
+                patch.object(cli_module, "run_local_protenix_validation", return_value=ok_px) as w_px,
+            ):
+                self.assertEqual(cli_module._validate_run(parser.parse_args(["validate-run", str(cdir), *w_args])), 0)
+            self.assertEqual((w_m1.call_args.kwargs["config"].seeds, w_m1.call_args.kwargs["config"].use_template), ((987, 654), False))
+            self.assertEqual((w_px.call_args.kwargs["config"].seeds, w_px.call_args.kwargs["config"].use_template), ((202,), "true"))
+
+    def test_launch_msa_pool_and_design_optimization_env_forwarding(self) -> None:
+        from esmfold2_pipeline.artifact_layout import validator_dir, validator_msa_cache_dir, validator_slug
+
+        self.assertEqual((validator_slug("mol-1"), validator_dir("mol-1"), validator_msa_cache_dir("mol-1")), ("mol_1", Path("validation/mol_1"), Path("validation/mol_1/msa_cache")))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cdir = Path(tmpdir) / "campaign"
+            cdir.mkdir()
+            (cdir / "config.yaml").write_text("validation:\n  model: mol-1\n  mol1:\n    samples: 1\n")
+            self.assertEqual(cli_module._launch_validation_msa_worker_pool(campaign_dir=cdir, args=_launch_args(validation_msa_workers=None)).count, 0)
+            (cdir / "config.yaml").write_text("validation:\n  model: mol-1\n  protenix:\n    enabled: true\n")
+            self.assertEqual(cli_module._launch_validation_msa_worker_pool(campaign_dir=cdir, args=_launch_args(validation_msa_workers=None)).count, 1)
+
+        parser = cli_module.build_parser()
+        run_args = parser.parse_args(["run", "/tmp/c", "--kernel-backend", "ariax_formers", "--early-exit", "balanced", "--design-batch-size", "3"])
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("ESMFOLD2_KERNEL_BACKEND", "ESMFOLD2_EARLY_EXIT_MODE", "ESMFOLD2_DESIGN_BATCH_SIZE"):
+                os.environ.pop(k, None)
+            with cli_module._design_optimization_env(run_args):
+                self.assertEqual((os.environ["ESMFOLD2_KERNEL_BACKEND"], os.environ["ESMFOLD2_EARLY_EXIT_MODE"], os.environ["ESMFOLD2_DESIGN_BATCH_SIZE"]), ("ariax", "balanced", "3"))
+            self.assertNotIn("ESMFOLD2_KERNEL_BACKEND", os.environ)
+
+        rm_args = parser.parse_args(["run-multi", "/tmp/c", "--gpus", "0,1", "--validation-msa-workers", "0", "--kernel-backend", "ariax_formers", "--early-exit", "safe", "--design-batch-size", "4"])
+        with patch.object(cli_module, "run_multi_campaign", return_value=types.SimpleNamespace(ok=True, run_id="r", completed_shards=0, recovered_shards=0, failed_workers=0, worker_results=[])) as rm:
+            self.assertEqual(cli_module._run_multi_campaign(rm_args), 0)
+        self.assertEqual(rm.call_args.kwargs["extra_env"], {"ESMFOLD2_KERNEL_BACKEND": "ariax", "ESMFOLD2_EARLY_EXIT_MODE": "safe", "ESMFOLD2_DESIGN_BATCH_SIZE": "4"})
 
 
 def _write_cli_test_pdb(path: Path) -> None:

@@ -5,7 +5,11 @@ import unittest
 from pathlib import Path
 
 from esmfold2_pipeline.artifacts import FastaRecord, write_fasta
-from esmfold2_pipeline.db import CampaignStore, connect_database
+from esmfold2_pipeline.db import (
+    CampaignStore,
+    ValidationLeaseLostError,
+    connect_database,
+)
 from esmfold2_pipeline.execution.mock_worker import (
     MOCK_CRITIC_NAME,
     MOCK_SEQUENCE,
@@ -177,6 +181,55 @@ class RecoveryAndStatusTest(unittest.TestCase):
                 status.issues[0].row_id,
                 f"{result.candidate_id}:{MOCK_CRITIC_NAME}",
             )
+
+    def test_stale_validation_worker_cannot_finalize_after_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            campaign_dir = Path(tmpdir)
+            plan_one_mock_shard(campaign_dir)
+            result = run_one_mock_shard(campaign_dir)
+            assert result is not None
+
+            conn = connect_database(campaign_dir / "campaign.sqlite")
+            store = CampaignStore(conn)
+            try:
+                store.create_validation_task(
+                    validation_id="val_fence_test",
+                    candidate_id=result.candidate_id,
+                    model_name="mol-1",
+                    validation_config_hash="cfg_fence",
+                    selection_rank=1,
+                )
+                first = store.claim_next_pending_validation_task(
+                    worker_id="stale-val",
+                    model_name="mol-1",
+                )
+                assert first is not None
+                recovered = store.recover_stale_validation_tasks(
+                    stale_before="9999-01-01T00:00:00.000Z"
+                )
+                self.assertEqual(recovered, 1)
+                second = store.claim_next_pending_validation_task(
+                    worker_id="active-val",
+                    model_name="mol-1",
+                )
+                assert second is not None
+                with self.assertRaises(ValidationLeaseLostError):
+                    store.fail_validation_task(
+                        validation_id="val_fence_test",
+                        attempt_id=first.attempt_id,
+                        error_message="stale crash",
+                        worker_id="stale-val",
+                        expected_attempt_count=first.attempt_count,
+                    )
+                row = store.fetch_one(
+                    "SELECT status, claim_worker_id, attempt_count FROM validation_tasks WHERE validation_id = ?",
+                    ("val_fence_test",),
+                )
+                self.assertEqual(row["status"], "running")
+                self.assertEqual(row["claim_worker_id"], "active-val")
+                self.assertEqual(row["attempt_count"], 2)
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

@@ -155,17 +155,20 @@ class ESMFoldingRuntime:
             )
         return self.biotite_structure.array(atoms)
 
-    def build_complex(self, inputs: dict[str, Any], output: dict[str, Any]):
+    def build_complex(self, inputs: dict[str, Any], output: dict[str, Any], *, batch_index: int = 0):
+        if batch_index < 0:
+            raise IndexError(f"batch_index must be non-negative, got {batch_index}")
+        sel = lambda val, nd, name: _select_lane_numpy(val, batch_index=batch_index, unbatched_ndim=nd, name=name)
         atom_array = self.to_atom_array(
-            coords=output["sample_atom_coords"][0].cpu().numpy(),
-            atom_to_token=inputs["atom_to_token"][0].cpu().numpy(),
-            res_type=inputs["res_type"][0].cpu().numpy(),
-            residue_index=inputs["token_index"][0].cpu().numpy(),
-            asym_id=inputs["asym_id"][0].cpu().numpy(),
-            mol_type=inputs["mol_type"][0].cpu().numpy(),
-            ref_atom_name_chars=inputs["ref_atom_name_chars"][0].cpu().numpy(),
-            ref_element=inputs["ref_element"][0].cpu().numpy(),
-            atom_attention_mask=inputs["atom_attention_mask"][0].cpu().numpy(),
+            coords=sel(output["sample_atom_coords"], 2, "sample_atom_coords"),
+            atom_to_token=sel(inputs["atom_to_token"], 1, "atom_to_token"),
+            res_type=sel(inputs["res_type"], 1, "res_type"),
+            residue_index=sel(inputs["token_index"], 1, "token_index"),
+            asym_id=sel(inputs["asym_id"], 1, "asym_id"),
+            mol_type=sel(inputs["mol_type"], 1, "mol_type"),
+            ref_atom_name_chars=sel(inputs["ref_atom_name_chars"], 2, "ref_atom_name_chars"),
+            ref_element=sel(inputs["ref_element"], 1, "ref_element"),
+            atom_attention_mask=sel(inputs["atom_attention_mask"], 1, "atom_attention_mask"),
         )
         return self.ProteinComplex.from_chains(
             [
@@ -248,6 +251,34 @@ def load_esm_folding_runtime(esm_repo: str | Path | None = None) -> ESMFoldingRu
         MOL_TYPE_NONPOLYMER=MOL_TYPE_NONPOLYMER,
         TARGET_SEQUENCES=dict(TARGET_SEQUENCES),
     )
+
+
+def _select_lane_numpy(
+    value: Any,
+    *,
+    batch_index: int,
+    unbatched_ndim: int,
+    name: str,
+) -> np.ndarray:
+    ndim = getattr(value, "ndim", None)
+    if ndim is None and hasattr(value, "dim"):
+        ndim = value.dim()
+    if ndim is not None and ndim <= unbatched_ndim:
+        if batch_index != 0:
+            raise IndexError(
+                f"batch_index {batch_index} out of range for unbatched {name} "
+                f"with ndim={ndim}"
+            )
+        selected = value
+    else:
+        selected = value[batch_index]
+    if hasattr(selected, "detach"):
+        selected = selected.detach()
+    if hasattr(selected, "cpu"):
+        selected = selected.cpu()
+    if hasattr(selected, "numpy"):
+        return selected.numpy()
+    return np.asarray(selected)
 
 
 def _resize_tensor(torch_module, tensor, *, dim: int, size: int):

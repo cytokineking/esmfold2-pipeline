@@ -2,13 +2,20 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+import inspect
+import json
 import math
 import os
 from pathlib import Path
 import random
+import time
 from typing import Any, Callable
 
 from esmfold2_pipeline.design.spec import DesignRunResult
+from esmfold2_pipeline.design.telemetry import (
+    StepTelemetryRecord,
+    TrajectoryTelemetryWriter,
+)
 
 
 MUTABLE_TOKEN = "#"
@@ -83,6 +90,7 @@ class StepResult:
     sequences: list[str]
     iptm: list[float | None] | None
     losses: dict[str, Any]
+    metrics: dict[str, Any] | None = None
 
 
 RunStep = Callable[[int, float, bool], StepResult]
@@ -204,7 +212,7 @@ def run_gradient_design_loop(
     fold_complex: Callable[..., dict[str, Any]],
     compute_structure_losses: Callable[[Any, int], dict[str, Any]],
     compute_plm_loss: Callable[..., Any],
-    build_complex: Callable[[Any, Any], Any],
+    build_complex: Callable[..., Any],
     compute_distogram_iptm_proxy: Callable[[Any, int, str, bool | None], dict[str, Any]],
     torch_module: Any | None = None,
     functional: Any | None = None,
@@ -213,6 +221,11 @@ def run_gradient_design_loop(
     device: str = "cuda",
     checkpoint_path: str | Path | None = None,
     checkpoint_fingerprint: str | None = None,
+    early_exit_evaluator: Any | None = None,
+    telemetry_writer: TrajectoryTelemetryWriter | None = None,
+    step_callback: Callable[..., None] | None = None,
+    cdr_indices: tuple[int, ...] | None = None,
+    compute_distogram_iptm_proxy_batch: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> DesignRunResult:
     if steps <= 0:
         raise ValueError("steps must be positive")
@@ -231,6 +244,7 @@ def run_gradient_design_loop(
         torch_module=torch,
         functional=functional,
     )
+    target_length = len(target_sequence.replace("|", ""))
     binder_length = len(binder_sequence)
 
     with seed_context(seed), torch.device(device):
@@ -248,7 +262,18 @@ def run_gradient_design_loop(
     optimizer = optim.SGD([logits], lr=LEARNING_RATE)
     last_design_fold: dict[str, Any] | None = None
     last_confidence_fold: dict[str, Any] | None = None
+    prev_sequences: list[str] | None = None
     checkpoint = Path(checkpoint_path) if checkpoint_path is not None else None
+    checkpoint_telemetry_path = (
+        checkpoint.with_name(checkpoint.name + ".telemetry.jsonl")
+        if checkpoint is not None
+        else None
+    )
+    checkpoint_telemetry_writer = (
+        TrajectoryTelemetryWriter(checkpoint_telemetry_path)
+        if checkpoint_telemetry_path is not None
+        else None
+    )
     checkpoint_id = {
         "version": 1,
         "fingerprint": checkpoint_fingerprint,
@@ -264,17 +289,44 @@ def run_gradient_design_loop(
     resume_state = None
     if checkpoint is not None and checkpoint.exists():
         resume_state = _load_design_checkpoint(
-            checkpoint, checkpoint_id=checkpoint_id, logits=logits,
-            optimizer=optimizer, torch=torch, device=device,
+            checkpoint,
+            checkpoint_id=checkpoint_id,
+            logits=logits,
+            optimizer=optimizer,
+            torch=torch,
+            device=device,
+            telemetry_path=checkpoint_telemetry_path,
         )
-        print(f"[esmfold2-pipeline] resumed design after step {resume_state['next_step']}", flush=True)
+        print(
+            f"[esmfold2-pipeline] resumed design after step {resume_state['next_step']}",
+            flush=True,
+        )
+
+    def _compute_step_proxy_scores(distogram_logits: Any, sequences: list[str]) -> list[dict[str, Any]] | None:
+        ndim, shape = getattr(distogram_logits, "ndim", None), getattr(distogram_logits, "shape", None)
+        if ndim not in (3, 4) or shape is None or len(shape) < 3 or shape[-3] != shape[-2]:
+            return None
+        binder_seqs = [seq.split("|")[-1] for seq in sequences]
+        if int(shape[-2]) != target_length + len(binder_seqs[0]):
+            return None
+        try:
+            if compute_distogram_iptm_proxy_batch is not None:
+                return list(compute_distogram_iptm_proxy_batch(distogram_logits, target_length, binder_seqs, is_antibody))
+            if batch_size > 1 and ndim == 4:
+                from esmfold2_pipeline.design.metrics import compute_distogram_iptm_proxy_batch as _batch_proxy
+
+                return _batch_proxy(distogram_logits, target_length, binder_seqs, is_antibody, cdr_indices=cdr_indices, torch_module=torch)
+            return [dict(compute_distogram_iptm_proxy(distogram_logits, target_length, binder_seqs[0], is_antibody))]
+        except Exception:
+            return None
 
     def run_step(
         step: int,
         temperature: float,
         calculate_confidence: bool,
     ) -> StepResult:
-        nonlocal logits, last_design_fold, last_confidence_fold
+        nonlocal logits, last_design_fold, last_confidence_fold, prev_sequences
+        step_start = time.monotonic()
         optimizer.zero_grad()
 
         inversion_model = select_inversion_model(
@@ -336,10 +388,30 @@ def run_gradient_design_loop(
         step_losses = {key: value.detach().cpu() for key, value in losses.items()}
         step_losses["plm_loss"] = plm_loss.detach().cpu()
         step_losses["total_loss"] = (structure_loss + plm_loss).detach().cpu()
+
+        proxy_results = _compute_step_proxy_scores(fold_result["distogram_logits"], sequences)
+        lane_proxies = [_finite_float_or_none(item.get("distogram_iptm_proxy")) for item in proxy_results] if proxy_results is not None else None
+        lane_cdr_proxies = [_finite_float_or_none(item.get("cdr_distogram_iptm_proxy")) for item in proxy_results] if proxy_results is not None else None
+        seq_changed = None if prev_sequences is None else (sequences != prev_sequences)
+        prev_sequences = list(sequences)
+        step_metrics: dict[str, Any] = {
+            "structure_loss": _finite_float_or_none(_loss_item(structure_loss.detach().cpu(), 0)),
+            "plm_loss": _finite_float_or_none(_loss_item(step_losses["plm_loss"], 0)),
+            "total_loss": _finite_float_or_none(_loss_item(step_losses["total_loss"], 0)),
+            "distogram_iptm_proxy": lane_proxies[0] if lane_proxies else None,
+            "distogram_iptm_proxy_by_lane": lane_proxies,
+            "cdr_contact_prob": lane_cdr_proxies[0] if lane_cdr_proxies else None,
+            "target_drift_rmse": _finite_float_or_none(_loss_item(step_losses.get("target_geometry_drift_rmse"), 0)),
+            "structure_grad_norm": _tensor_norm_float(structure_grad),
+            "plm_grad_norm": _tensor_norm_float(plm_grad),
+            "sequence_changed": seq_changed,
+            "elapsed_seconds": float(time.monotonic() - step_start),
+        }
         return StepResult(
             sequences=sequences,
             iptm=fold_result.get("iptm", None),
             losses=step_losses,
+            metrics=step_metrics,
         )
 
     def score_sequence(
@@ -348,7 +420,6 @@ def run_gradient_design_loop(
         trajectory: dict[int, dict[str, Any]],
     ) -> list[dict[str, Any]]:
         nonlocal last_confidence_fold
-        target_length = len(target_sequence.replace("|", ""))
         binder_seq = best_sequence.split("|")[-1]
         binder_design = sequence_to_one_hot(
             binder_seq,
@@ -356,10 +427,16 @@ def run_gradient_design_loop(
             torch_module=torch,
             functional=functional,
         )[..., 2:22]
+        last_step = max(trajectory) if trajectory else None
+        final_loss_tensor = (
+            trajectory[last_step].get("total_loss")
+            if last_step is not None
+            else None
+        )
         results: list[dict[str, Any]] = []
         for critic_name, critic_model in critic_models.items():
             is_scaling_critic = "ESMFold2-Experimental-Fast-base" in critic_name
-            if is_scaling_critic and device == "cuda":
+            if is_scaling_critic and str(device).startswith("cuda"):
                 critic_model.cuda()
             final_fold = fold_complex(
                 critic_model,
@@ -372,9 +449,16 @@ def run_gradient_design_loop(
                 seed=seed,
             )
             last_confidence_fold = final_fold
-            if is_scaling_critic and device == "cuda":
+            if is_scaling_critic and str(device).startswith("cuda"):
                 critic_model.cpu()
-            complex_obj = build_complex(final_fold["inputs"], final_fold["output"])
+            if _accepts_kwarg(build_complex, "batch_index"):
+                complex_obj = build_complex(
+                    final_fold["inputs"],
+                    final_fold["output"],
+                    batch_index=0,
+                )
+            else:
+                complex_obj = build_complex(final_fold["inputs"], final_fold["output"])
             iptm_proxy_scores = compute_distogram_iptm_proxy(
                 final_fold["distogram_logits"],
                 target_length,
@@ -390,45 +474,81 @@ def run_gradient_design_loop(
                     "batch_idx": batch_index,
                     "designed_sequence": best_sequence,
                     "complex": complex_obj,
-                    "final_loss": _loss_item(
-                        trajectory[steps - 1]["total_loss"],
-                        batch_index,
-                    ),
+                    "final_loss": _loss_item(final_loss_tensor, batch_index),
                     "iptm": iptm,
                     "iptm_scope": final_fold.get("iptm_scope"),
                     "iptm_aggregation": final_fold.get("iptm_aggregation"),
                     "complex_iptm": _loss_item(
                         final_fold.get("complex_iptm"),
-                        batch_index,
+                        0,
                     ),
+                    "confidence_fold": final_fold,
                     "logits": logits[batch_index].detach().cpu(),
                     **iptm_proxy_scores,
                 }
             )
         return results
 
-    loop_options: dict[str, Any] = {}
+    loop_options: dict[str, Any] = {
+        "early_exit_evaluator": early_exit_evaluator,
+        "telemetry_writer": telemetry_writer,
+        "step_callback": step_callback,
+    }
     if checkpoint is not None:
         if checkpoint_fingerprint is None:
             raise ValueError("checkpoint_fingerprint is required when checkpointing")
         if resume_state is not None:
             loop_options.update(
                 start_step=resume_state["next_step"],
-                initial_trajectory=resume_state["trajectory"],
+                initial_trajectory=resume_state.get("trajectory"),
                 initial_best_iptm=resume_state["best_iptm"],
                 initial_best_sequences=resume_state["best_sequences"],
+                initial_best_fallback_proxy=resume_state.get("best_fallback_proxy"),
+                initial_best_fallback_sequences=resume_state.get(
+                    "best_fallback_sequences"
+                ),
+                initial_early_exit_state=resume_state.get("early_exit_state"),
+                allow_sparse_trajectory=bool(resume_state.get("sparse_trajectory")),
             )
 
-        def save_checkpoint(next_step, trajectory, best_iptm, best_sequences):
+        def save_checkpoint(
+            next_step,
+            trajectory,
+            best_iptm,
+            best_sequences,
+            early_exit_state=None,
+            *,
+            best_fallback_proxy=None,
+            best_fallback_sequences=None,
+        ):
             # Retain the penultimate checkpoint until the critic and artifact
             # writes finish; a retry then recomputes the last design fold.
             if next_step >= steps:
                 return
+            completed_step = next_step - 1
+            last_losses = trajectory.get(completed_step)
+            if checkpoint_telemetry_writer is not None and last_losses is not None:
+                checkpoint_telemetry_writer.append_mapping(
+                    {
+                        "event": "checkpoint_step",
+                        "step": completed_step,
+                        "losses": _losses_to_jsonable(last_losses),
+                    }
+                )
             _write_design_checkpoint(
-                checkpoint, checkpoint_id=checkpoint_id, next_step=next_step,
-                trajectory=trajectory, best_iptm=best_iptm,
-                best_sequences=best_sequences, logits=logits,
-                optimizer=optimizer, torch=torch, device=device,
+                checkpoint,
+                checkpoint_id=checkpoint_id,
+                next_step=next_step,
+                last_losses=last_losses,
+                best_iptm=best_iptm,
+                best_sequences=best_sequences,
+                best_fallback_proxy=best_fallback_proxy,
+                best_fallback_sequences=best_fallback_sequences,
+                logits=logits,
+                optimizer=optimizer,
+                torch=torch,
+                device=device,
+                early_exit_state=early_exit_state,
             )
 
         loop_options["on_step_completed"] = save_checkpoint
@@ -473,24 +593,80 @@ def run_design_loop(
     initial_trajectory: dict[int, dict[str, Any]] | None = None,
     initial_best_iptm: list[float] | None = None,
     initial_best_sequences: list[str] | None = None,
+    initial_best_fallback_proxy: list[float | None] | None = None,
+    initial_best_fallback_sequences: list[str] | None = None,
+    initial_early_exit_state: dict[str, Any] | None = None,
+    allow_sparse_trajectory: bool = False,
     on_step_completed: Callable[..., None] | None = None,
+    early_exit_evaluator: Any | None = None,
+    telemetry_writer: TrajectoryTelemetryWriter | None = None,
+    step_callback: Callable[..., None] | None = None,
 ) -> DesignRunResult:
     if steps <= 0:
         raise ValueError("steps must be positive")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
 
-    if start_step < 0 or start_step >= steps:
+    early_exit_state: dict[str, Any] = dict(initial_early_exit_state or {})
+    early_exit_stopped = bool(early_exit_state.get("stopped"))
+    if start_step < 0 or (start_step > steps if early_exit_stopped else start_step >= steps):
         raise ValueError("start_step must be in the design step range")
     trajectory = dict(initial_trajectory or {})
-    best_iptm = list(initial_best_iptm) if initial_best_iptm is not None else [-1.0] * batch_size
-    best_sequences = list(initial_best_sequences) if initial_best_sequences is not None else [""] * batch_size
+    best_iptm = (
+        list(initial_best_iptm)
+        if initial_best_iptm is not None
+        else [-1.0] * batch_size
+    )
+    best_sequences = (
+        list(initial_best_sequences)
+        if initial_best_sequences is not None
+        else [""] * batch_size
+    )
     if len(best_iptm) != batch_size or len(best_sequences) != batch_size:
         raise ValueError("checkpoint best-sequence state does not match batch_size")
-    if set(trajectory) != set(range(start_step)):
+    if not allow_sparse_trajectory and set(trajectory) != set(range(start_step)):
         raise ValueError("checkpoint trajectory does not match start_step")
 
-    for step in range(start_step, steps):
+    if initial_best_fallback_proxy is not None:
+        if len(initial_best_fallback_proxy) != batch_size:
+            raise ValueError("checkpoint fallback proxy state does not match batch_size")
+        best_proxy = [float(v) if (v is not None and math.isfinite(float(v))) else -math.inf for v in initial_best_fallback_proxy]
+    else:
+        best_proxy = [-math.inf] * batch_size
+    if initial_best_fallback_sequences is not None:
+        if len(initial_best_fallback_sequences) != batch_size:
+            raise ValueError("checkpoint fallback sequence state does not match batch_size")
+        best_fallback_sequences = [str(seq) for seq in initial_best_fallback_sequences]
+    else:
+        best_fallback_sequences = list(best_sequences)
+    last_sequences = list(best_sequences)
+    prev_sequences: list[str] | None = None
+    last_early_exit_decision: Any | None = None
+    checkpoints = tuple(getattr(early_exit_evaluator, "checkpoints", ()) or ())
+    on_step_accepts_ee = on_step_completed is not None and _accepts_positional_args(on_step_completed, 5)
+    on_step_accepts_fp = on_step_completed is not None and _accepts_kwarg(on_step_completed, "best_fallback_proxy")
+    on_step_accepts_fs = on_step_completed is not None and _accepts_kwarg(on_step_completed, "best_fallback_sequences")
+
+    def _emit_checkpoint(next_step_value: int) -> None:
+        if on_step_completed is None:
+            return
+        kw: dict[str, Any] = {}
+        if on_step_accepts_fp:
+            kw["best_fallback_proxy"] = [_finite_float_or_none(v) for v in best_proxy]
+        if on_step_accepts_fs:
+            kw["best_fallback_sequences"] = list(best_fallback_sequences)
+        args = (next_step_value, trajectory, best_iptm, best_sequences)
+        if on_step_accepts_ee:
+            on_step_completed(*args, early_exit_state, **kw)
+        else:
+            on_step_completed(*args, **kw)
+
+    if early_exit_stopped:
+        for i in range(batch_size):
+            if best_sequences[i] == "":
+                best_sequences[i] = best_fallback_sequences[i] or last_sequences[i]
+
+    for step in ([] if early_exit_stopped else range(start_step, steps)):
         temperature = temperature_for_step(step, steps)
         step_result = run_step(
             step,
@@ -503,6 +679,9 @@ def run_design_loop(
                 f"expected batch_size={batch_size}"
             )
         trajectory[step] = step_result.losses
+        last_sequences = list(step_result.sequences)
+        step_metrics = step_result.metrics or {}
+        lane_proxies = step_metrics.get("distogram_iptm_proxy_by_lane")
         if step_result.iptm is not None:
             if len(step_result.iptm) != batch_size:
                 raise ValueError(
@@ -513,18 +692,112 @@ def run_design_loop(
                 if value is not None and value > best_iptm[batch_index]:
                     best_iptm[batch_index] = float(value)
                     best_sequences[batch_index] = step_result.sequences[batch_index]
-        if on_step_completed is not None:
-            on_step_completed(step + 1, trajectory, best_iptm, best_sequences)
+        for batch_index, seq in enumerate(step_result.sequences):
+            proxy_val = (
+                _finite_float_or_none(lane_proxies[batch_index])
+                if isinstance(lane_proxies, list) and batch_index < len(lane_proxies)
+                else (
+                    _finite_float_or_none(step_metrics.get("distogram_iptm_proxy"))
+                    if batch_index == 0
+                    else None
+                )
+            )
+            if proxy_val is not None and proxy_val > best_proxy[batch_index]:
+                best_proxy[batch_index] = proxy_val
+                best_fallback_sequences[batch_index] = seq
+            elif best_fallback_sequences[batch_index] == "":
+                best_fallback_sequences[batch_index] = seq
+
+        seq_changed = step_metrics.get("sequence_changed")
+        if seq_changed is None and prev_sequences is not None:
+            seq_changed = step_result.sequences != prev_sequences
+        prev_sequences = list(step_result.sequences)
+
+        primary_iptm = None
+        if step_result.iptm is not None and len(step_result.iptm) > 0:
+            primary_iptm = _finite_float_or_none(step_result.iptm[0])
+        telemetry_record = StepTelemetryRecord(
+            step=step,
+            temperature=float(temperature),
+            structure_loss=_finite_float_or_none(step_metrics.get("structure_loss")),
+            plm_loss=_finite_float_or_none(step_metrics["plm_loss"] if "plm_loss" in step_metrics else _loss_item(step_result.losses.get("plm_loss"), 0)),
+            total_loss=_finite_float_or_none(step_metrics["total_loss"] if "total_loss" in step_metrics else _loss_item(step_result.losses.get("total_loss"), 0)),
+            distogram_iptm_proxy=_finite_float_or_none(step_metrics.get("distogram_iptm_proxy")),
+            hotspot_contact_prob=_finite_float_or_none(step_metrics.get("hotspot_contact_prob")),
+            cdr_contact_prob=_finite_float_or_none(step_metrics.get("cdr_contact_prob")),
+            target_drift_rmse=_finite_float_or_none(step_metrics.get("target_drift_rmse")),
+            mutable_entropy=_finite_float_or_none(step_metrics.get("mutable_entropy")),
+            structure_grad_norm=_finite_float_or_none(step_metrics.get("structure_grad_norm")),
+            plm_grad_norm=_finite_float_or_none(step_metrics.get("plm_grad_norm")),
+            sequence_changed=seq_changed,
+            iptm=primary_iptm,
+            elapsed_seconds=_finite_float_or_none(step_metrics.get("elapsed_seconds")),
+        )
+        if telemetry_writer is not None:
+            telemetry_writer.append_record(telemetry_record, extra={"event": "step_telemetry"})
+        if step_callback is not None:
+            if _accepts_kwarg(step_callback, "metrics"):
+                step_callback(step, step_result.sequences, step_result.iptm, step_result.losses, metrics=step_metrics)
+            else:
+                step_callback(step, step_result.sequences, step_result.iptm, step_result.losses)
+
+        if early_exit_evaluator is not None:
+            decision = early_exit_evaluator.evaluate(telemetry_record)
+            if step in checkpoints or last_early_exit_decision is None:
+                if step in checkpoints:
+                    last_early_exit_decision = decision
+                    early_exit_state = {
+                        "last_decision": decision.to_dict(),
+                        "stopped": bool(decision.should_stop),
+                    }
+            if decision.should_stop:
+                early_exit_stopped = True
+                for batch_index in range(batch_size):
+                    if best_sequences[batch_index] == "":
+                        best_sequences[batch_index] = (
+                            best_fallback_sequences[batch_index]
+                            or last_sequences[batch_index]
+                        )
+                _emit_checkpoint(step + 1)
+                break
+
+        _emit_checkpoint(step + 1)
+
+    if early_exit_stopped:
+        last_step = max(trajectory) if trajectory else None
+        final_losses = trajectory[last_step].get("total_loss") if last_step is not None else None
+        decision_dict = (
+            last_early_exit_decision.to_dict()
+            if last_early_exit_decision is not None
+            else early_exit_state.get("last_decision")
+        )
+        critic_results = [
+            {
+                "is_antibody": None,
+                "batch_idx": batch_index,
+                "designed_sequence": best_sequences[batch_index],
+                "final_loss": _loss_item(final_losses, batch_index),
+                "early_exit_stopped": True,
+                "early_exit_decision": decision_dict,
+            }
+            for batch_index in range(batch_size)
+        ]
+        return DesignRunResult(
+            best_sequences=best_sequences,
+            trajectory=trajectory,
+            critic_results=critic_results,
+        )
 
     if not all(sequence != "" for sequence in best_sequences):
         raise AssertionError("design loop did not select a best sequence for every batch")
 
-    critic_results: list[dict[str, Any]] = []
+    critic_results = []
     for batch_index, best_sequence in enumerate(best_sequences):
         critic_results.extend(score_sequence(batch_index, best_sequence, trajectory))
 
     if not critic_results:
-        final_losses = trajectory[steps - 1].get("total_loss")
+        last_step = max(trajectory) if trajectory else None
+        final_losses = trajectory[last_step].get("total_loss") if last_step is not None else None
         for batch_index, best_sequence in enumerate(best_sequences):
             critic_results.append(
                 {
@@ -535,6 +808,11 @@ def run_design_loop(
                 }
             )
 
+    if last_early_exit_decision is not None:
+        decision_dict = last_early_exit_decision.to_dict()
+        for entry in critic_results:
+            entry.setdefault("early_exit_decision", decision_dict)
+
     return DesignRunResult(
         best_sequences=best_sequences,
         trajectory=trajectory,
@@ -543,24 +821,47 @@ def run_design_loop(
 
 
 def _write_design_checkpoint(
-    path, *, checkpoint_id, next_step, trajectory, best_iptm, best_sequences,
-    logits, optimizer, torch, device,
+    path,
+    *,
+    checkpoint_id,
+    next_step,
+    last_losses=None,
+    trajectory=None,
+    best_iptm,
+    best_sequences,
+    best_fallback_proxy=None,
+    best_fallback_sequences=None,
+    logits,
+    optimizer,
+    torch,
+    device,
+    early_exit_state=None,
 ) -> None:
+    """Write a lean O(1) resume checkpoint without embedding growing trajectory history."""
     import numpy as np
 
+    del trajectory
     np_state = np.random.get_state()
+    cuda_mod = getattr(torch, "cuda", None) if str(device).startswith("cuda") else None
+    cuda_rng = cuda_mod.get_rng_state_all() if (cuda_mod is not None and bool(cuda_mod.is_available())) else None
+    mps_mod = getattr(torch, "mps", None) if device == "mps" else None
     payload = {
+        "checkpoint_format": "lean_v2",
         "id": checkpoint_id,
         "next_step": next_step,
-        "trajectory": trajectory,
+        "last_losses": last_losses,
         "best_iptm": best_iptm,
         "best_sequences": best_sequences,
+        "best_fallback_proxy": [_finite_float_or_none(v) for v in best_fallback_proxy] if best_fallback_proxy is not None else None,
+        "best_fallback_sequences": list(best_fallback_sequences) if best_fallback_sequences is not None else None,
         "logits": logits.detach().cpu(),
         "optimizer": optimizer.state_dict(),
         "python_rng": random.getstate(),
         "numpy_rng": (np_state[0], torch.from_numpy(np_state[1].copy()), *np_state[2:]),
         "torch_rng": torch.get_rng_state(),
-        "mps_rng": torch.mps.get_rng_state() if device == "mps" else None,
+        "cuda_rng": cuda_rng,
+        "mps_rng": mps_mod.get_rng_state() if mps_mod is not None else None,
+        "early_exit_state": early_exit_state,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -568,7 +869,16 @@ def _write_design_checkpoint(
     os.replace(temporary, path)
 
 
-def _load_design_checkpoint(path, *, checkpoint_id, logits, optimizer, torch, device):
+def _load_design_checkpoint(
+    path,
+    *,
+    checkpoint_id,
+    logits,
+    optimizer,
+    torch,
+    device,
+    telemetry_path: Path | None = None,
+):
     import numpy as np
 
     payload = torch.load(path, map_location="cpu", weights_only=True)
@@ -584,9 +894,108 @@ def _load_design_checkpoint(path, *, checkpoint_id, logits, optimizer, torch, de
     np_state = payload["numpy_rng"]
     np.random.set_state((np_state[0], np_state[1].numpy(), *np_state[2:]))
     torch.set_rng_state(payload["torch_rng"])
-    if device == "mps":
+    cuda_rng = payload.get("cuda_rng")
+    if cuda_rng is not None and str(device).startswith("cuda"):
+        cuda_mod = getattr(torch, "cuda", None)
+        if cuda_mod is not None and bool(cuda_mod.is_available()):
+            cuda_mod.set_rng_state_all(cuda_rng)
+    if device == "mps" and payload.get("mps_rng") is not None:
         torch.mps.set_rng_state(payload["mps_rng"])
+
+    if "trajectory" in payload and isinstance(payload["trajectory"], dict):
+        # Legacy checkpoint format with embedded trajectory dict.
+        payload["sparse_trajectory"] = False
+    else:
+        reconstructed = _reconstruct_trajectory_from_telemetry(
+            telemetry_path,
+            max_step_exclusive=next_step,
+        )
+        if set(reconstructed) == set(range(next_step)):
+            payload["trajectory"] = reconstructed
+            payload["sparse_trajectory"] = False
+        else:
+            if not reconstructed and payload.get("last_losses") is not None:
+                reconstructed[next_step - 1] = payload["last_losses"]
+            payload["trajectory"] = reconstructed
+            payload["sparse_trajectory"] = True
     return payload
+
+
+def _reconstruct_trajectory_from_telemetry(telemetry_path: Path | None, *, max_step_exclusive: int) -> dict[int, dict[str, Any]]:
+    if telemetry_path is None or not telemetry_path.exists():
+        return {}
+    reconstructed: dict[int, dict[str, Any]] = {}
+    try:
+        with telemetry_path.open("r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                if not raw_line.strip():
+                    continue
+                entry = json.loads(raw_line)
+                step, losses = entry.get("step"), entry.get("losses")
+                if entry.get("event") == "checkpoint_step" and isinstance(step, int) and 0 <= step < max_step_exclusive and isinstance(losses, dict):
+                    reconstructed[step] = losses
+    except (OSError, ValueError, TypeError):
+        return {}
+    return reconstructed
+
+
+def _losses_to_jsonable(losses: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in losses.items():
+        if hasattr(v, "detach"):
+            v = v.detach()
+        if hasattr(v, "cpu"):
+            v = v.cpu()
+        out[k] = v.tolist() if hasattr(v, "tolist") else v
+    return out
+
+
+def _finite_float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except Exception:
+            return None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _tensor_norm_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        v = value.detach() if hasattr(value, "detach") else value
+        v = v.float() if hasattr(v, "float") else v
+        return _finite_float_or_none(v.norm()) if hasattr(v, "norm") else None
+    except Exception:
+        return None
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for p in params
+    )
+
+
+def _accepts_positional_args(fn: Callable[..., Any], count: int) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params) or (
+        sum(p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD) for p in params) >= count
+    )
 
 
 def _loss_item(value: Any, batch_index: int) -> Any:

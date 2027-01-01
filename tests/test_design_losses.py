@@ -364,6 +364,151 @@ class DesignLossTest(unittest.TestCase):
 
         self.assertEqual(mask.tolist(), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    def test_masked_min_k_parity_ties_nan_and_cache(self) -> None:
+        import torch
+
+        def legacy(x, mask, k: int):
+            y = torch.sort(torch.where(mask.bool(), x, float("nan")))[0]
+            km = (torch.arange(y.shape[-1], device=y.device) < k) & (~torch.isnan(y))
+            return torch.where(km, y, 0).sum(-1) / (km.sum(-1) + 1e-8)
+
+        base_x = torch.tensor([[3.0, 1.5, 0.2, 4.0, 2.5, 0.7, 5.0], [9.0, 1.2, 8.0, 2.4, 7.0, 6.0, 5.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]])
+        mask = torch.tensor([[True, False, True, True, False, True, True], [False, True, False, True, False, False, False], [False] * 7])
+        for k in (0, 1, 2, 4, 10):
+            xn, xo = base_x.clone().requires_grad_(True), base_x.clone().requires_grad_(True)
+            on, oo = losses.masked_min_k(xn, mask, k=k, torch_module=torch), legacy(xo, mask, k=k)
+            on.sum().backward(); oo.sum().backward()
+            self.assertTrue(torch.allclose(on, oo, atol=1e-6) and torch.allclose(xn.grad, xo.grad, atol=1e-6))
+            self.assertTrue(torch.equal(xn.grad[~mask], torch.zeros_like(xn.grad[~mask])))
+
+        # Ties + unmasked NaN ignored cleanly without corrupting grads.
+        tx = torch.tensor([1.0, 2.0, 1.0, 1.0, 0.1], requires_grad=True)
+        tm = torch.tensor([True, True, True, True, False])
+        to = losses.masked_min_k(tx, tm, k=2, torch_module=torch)
+        to.backward()
+        self.assertTrue(torch.isfinite(tx.grad).all() and float(tx.grad[1]) == 0.0 and float(tx.grad[4]) == 0.0)
+        self.assertAlmostEqual(float(tx.grad.sum()), 1.0, places=6)
+
+        nx = torch.tensor([[float("nan"), 2.0, 1.0, 4.0]], requires_grad=True)
+        nm = torch.tensor([[True, True, True, False]])
+        no = losses.masked_min_k(nx, nm, k=2, torch_module=torch)
+        no.sum().backward()
+        self.assertAlmostEqual(float(no[0].detach()), 1.5, places=6)
+        self.assertTrue(torch.isfinite(nx.grad).all() and float(nx.grad[0, 0]) == 0.0)
+
+        mp_a = losses.get_mid_points(torch, device="cpu", dtype=torch.float32)
+        mp_b = losses.get_mid_points(torch, device=torch.device("cpu"), dtype=torch.float32)
+        mp_bf16 = losses.get_mid_points(torch, device="cpu", dtype=torch.bfloat16)
+        self.assertIs(mp_a, mp_b); self.assertIsNot(mp_a, mp_bf16)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    def test_padded_bucket_structure_hotspot_and_mosaic_losses_zero_pad_grads(self) -> None:
+        import torch
+
+        torch.manual_seed(5)
+        target_len, padded_len, full_len = 4, 16, 20
+        logits = torch.randn((2, full_len, full_len, 128), dtype=torch.float32)
+
+        def _assert_pad_zero_grad(grad):
+            self.assertTrue(torch.equal(grad[0, 16:, :, :], torch.zeros_like(grad[0, 16:, :, :])))
+            self.assertTrue(torch.equal(grad[0, :, 16:, :], torch.zeros_like(grad[0, :, 16:, :])))
+
+        # Structure losses: binder_lengths == explicit binder_mask == per-lane unpadded, with zero pad grads.
+        var_out = losses.compute_structure_losses(logits, binder_length=padded_len, binder_lengths=(12, 16), torch_module=torch)
+        l0 = losses.compute_structure_losses(logits[0:1, :16, :16, :], binder_length=12, torch_module=torch)
+        l1 = losses.compute_structure_losses(logits[1:2, :20, :20, :], binder_length=16, torch_module=torch)
+        for k in var_out:
+            self.assertAlmostEqual(float(var_out[k][0]), float(l0[k][0]), places=5)
+            self.assertAlmostEqual(float(var_out[k][1]), float(l1[k][0]), places=5)
+
+        bmask = torch.zeros((2, full_len), dtype=torch.bool)
+        bmask[0, target_len:16] = True; bmask[1, target_len:20] = True
+        bm_in = logits.detach().clone().requires_grad_(True)
+        bm_out = losses.compute_structure_losses(bm_in, binder_length=padded_len, binder_mask=bmask, torch_module=torch)
+        for k in var_out:
+            self.assertTrue(torch.allclose(bm_out[k], var_out[k], atol=1e-6))
+        bm_out["total_loss"].sum().backward()
+        _assert_pad_zero_grad(bm_in.grad)
+
+        # chain_mask intersects both role masks and zeroes invalid target residue grads.
+        valid = torch.ones((2, full_len), dtype=torch.bool)
+        valid[0, 2] = False; valid[0, 16:] = False
+        cm_in = logits.detach().clone().requires_grad_(True)
+        cm_out = losses.compute_structure_losses(cm_in, binder_length=padded_len, binder_mask=bmask, chain_mask=valid, torch_module=torch)
+        keep = torch.tensor([0, 1, 3, *range(4, 16)])
+        l0_no2 = losses.compute_structure_losses(logits[0:1].index_select(1, keep).index_select(2, keep), binder_length=12, torch_module=torch)
+        self.assertAlmostEqual(float(cm_out["total_loss"][0].detach()), float(l0_no2["total_loss"][0]), places=5)
+        cm_out["total_loss"].sum().backward()
+        _assert_pad_zero_grad(cm_in.grad)
+        self.assertTrue(torch.equal(cm_in.grad[0, 2, :, :], torch.zeros_like(cm_in.grad[0, 2, :, :])))
+
+        with self.assertRaisesRegex(ValueError, "outside valid range"):
+            losses.compute_structure_losses(logits[:, :16, :16, :], binder_length=12, binder_lengths=(11, 13), torch_module=torch)
+
+        # Hotspot (both modes), mosaic CDR, framework penalty, and hotspot scores mask padded binder residues.
+        for mode in ("probability_hinge", "entropy_hotspot"):
+            hl = logits.detach().clone().requires_grad_(True)
+            b_hs = losses.compute_design_structure_losses(
+                hl, padded_len, torch_module=torch, hotspot_indices=(0, 3), hotspot_contact_weight=1.0,
+                hotspot_contact_cutoff_angstrom=20.0, hotspot_num_contacts=2, hotspot_contact_probability_target=0.8,
+                hotspot_loss_mode=mode, binder_lengths=(12, 16),
+            )
+            s_hs = losses.compute_design_structure_losses(
+                logits[0:1, :16, :16, :], 12, torch_module=torch, hotspot_indices=(0, 3), hotspot_contact_weight=1.0,
+                hotspot_contact_cutoff_angstrom=20.0, hotspot_num_contacts=2, hotspot_contact_probability_target=0.8, hotspot_loss_mode=mode,
+            )
+            self.assertAlmostEqual(float(b_hs["hotspot_contact_loss"][0].detach()), float(s_hs["hotspot_contact_loss"][0]), places=5)
+            b_hs["hotspot_contact_loss"].sum().backward()
+            _assert_pad_zero_grad(hl.grad)
+
+        for fn, extra in (
+            (losses.compute_mosaic_cdr_contact_loss, dict(cdr_indices=(1, 10, 14), num_target_contacts=1)),
+            (losses.compute_framework_contact_penalty_loss, dict(cdr_indices=(1, 10, 14), num_target_contacts=1, contact_probability_threshold=0.05)),
+            (losses.hotspot_contact_probability_scores, dict(binder_contact_indices=(1, 10, 14), hotspot_num_contacts=2)),
+        ):
+            ml = logits.detach().clone().requires_grad_(True)
+            b_val = fn(torch, ml, padded_len, hotspot_indices=(1, 2), contact_cutoff_angstrom=20.0, binder_lengths=(12, 16), **extra)
+            single_extra = {k: ((1, 10) if isinstance(v, tuple) else v) for k, v in extra.items()}
+            s_val = fn(torch, logits[0:1, :16, :16, :], 12, hotspot_indices=(1, 2), contact_cutoff_angstrom=20.0, **single_extra)
+            self.assertTrue(torch.allclose(b_val[0], s_val[0], atol=1e-5))
+            b_val.sum().backward()
+            _assert_pad_zero_grad(ml.grad)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    def test_cached_loss_tensors_warmed_in_inference_mode_support_backward(self) -> None:
+        import torch
+
+        losses.clear_loss_caches()
+        warm = torch.randn((1, 20, 20, 128), dtype=torch.float32)
+        with torch.inference_mode():
+            mp = losses.get_mid_points(torch, device="cpu", dtype=torch.float32)
+            losses.compute_design_structure_losses(
+                warm, 16, torch_module=torch, hotspot_indices=(0, 2), hotspot_contact_weight=0.5,
+                hotspot_contact_cutoff_angstrom=20.0, hotspot_num_contacts=1, hotspot_contact_probability_target=0.6,
+                hotspot_loss_mode="entropy_hotspot",
+            )
+            losses.compute_mosaic_cdr_contact_loss(
+                torch, warm, 16, cdr_indices=(1, 3), contact_cutoff_angstrom=20.0, num_target_contacts=1, hotspot_indices=(0, 2),
+            )
+        self.assertFalse(mp.is_inference())
+        for _tm, val in losses._TENSOR_CACHE.values():
+            tensors = val if isinstance(val, tuple) else (val,)
+            for t in tensors:
+                self.assertFalse(t.is_inference())
+
+        grad_in = warm.detach().clone().requires_grad_(True)
+        out = losses.compute_design_structure_losses(
+            grad_in, 16, torch_module=torch, hotspot_indices=(0, 2), hotspot_contact_weight=0.5,
+            hotspot_contact_cutoff_angstrom=20.0, hotspot_num_contacts=1, hotspot_contact_probability_target=0.6,
+            hotspot_loss_mode="entropy_hotspot",
+        )
+        mosaic = losses.compute_mosaic_cdr_contact_loss(
+            torch, grad_in, 16, cdr_indices=(1, 3), contact_cutoff_angstrom=20.0, num_target_contacts=1, hotspot_indices=(0, 2),
+        )
+        (out["total_loss"] + mosaic).sum().backward()
+        self.assertTrue(grad_in.grad is not None and torch.isfinite(grad_in.grad).all() and float(grad_in.grad.abs().sum()) > 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

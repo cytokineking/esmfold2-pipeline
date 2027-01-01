@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+import inspect
 import json
 import os
 import shlex
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -18,11 +19,24 @@ from esmfold2_pipeline.config import (
     BINDER_TARGET_CONTACT_MODES,
     DEFAULT_ESMFOLD2_CRITIC_MODEL,
     DEFAULT_ESMFOLD2_INVERSION_MODEL,
+    DEFAULT_MAX_EPITOPE_RMSD,
+    DEFAULT_MAX_IB_RMSD,
+    DEFAULT_MIN_FNAT,
+    DEFAULT_MOL1_BATCH_SIZE,
+    DEFAULT_MOL1_RECYCLES,
+    DEFAULT_MOL1_SAMPLES,
+    DEFAULT_MOL1_SEEDS,
+    DEFAULT_MOL1_STEPS,
+    DEFAULT_MOL1_TIMEOUT_SECONDS,
+    EARLY_EXIT_MODES,
     ESMFOLD2_MODEL_ALIASES,
+    KERNEL_BACKEND_ALIASES,
     MOSAIC_FRAMEWORK_CONTACT_PENALTY_SCOPES,
     ConfigCheckResult,
     check_campaign_config,
+    parse_validation_config,
     resolve_esmfold2_model_name,
+    resolve_kernel_backend_name,
 )
 from esmfold2_pipeline.db import CampaignStore, connect_database
 from esmfold2_pipeline.esm_adapter import check_environment, preflight_models
@@ -56,18 +70,26 @@ from esmfold2_pipeline.reports import (
 )
 from esmfold2_pipeline.validation import (
     DEFAULT_MSA_MAX_REQUESTS_PER_MINUTE,
-    DEFAULT_VALIDATE_MODEL,
     DEFAULT_PROTENIX_TOKEN_LIMIT,
+    DEFAULT_VALIDATE_MODEL,
     DEFAULT_VALIDATION_BINDER_LENGTH,
+    MOL1_VALIDATE_MODEL,
+    PROTENIX_VALIDATE_MODEL,
+    Mol1RunnerConfig,
     ProtenixRunnerConfig,
     ValidationPlanConfig,
-    default_validation_binder_sequence,
+    check_mol1_environment,
     check_protenix_environment,
+    check_validation_environment,
+    default_validation_binder_sequence,
+    is_mol1_model,
+    is_protenix_model,
     plan_msa_prefetch,
     plan_validation_tasks,
+    run_local_mol1_validation,
     run_local_protenix_validation,
-    run_msa_prefetch_worker,
     run_mock_validation,
+    run_msa_prefetch_worker,
     run_multi_validation,
     validate_conditioning_config,
 )
@@ -77,8 +99,33 @@ from esmfold2_pipeline.validation.workers import (
 
 
 _LOCAL_RUNTIME_CACHE_DISABLE_ENV = "ESMFOLD2_PIPELINE_DISABLE_LOCAL_RUNTIME_CACHE"
+_KERNEL_BACKEND_ENV = "ESMFOLD2_KERNEL_BACKEND"
+_EARLY_EXIT_MODE_ENV = "ESMFOLD2_EARLY_EXIT_MODE"
+_DESIGN_BATCH_SIZE_ENV = "ESMFOLD2_DESIGN_BATCH_SIZE"
 DEFAULT_MIN_IPTM = 0.6
 DEFAULT_MAX_DESIGNS = 100
+_PROTENIX_ONLY_CLI_FLAGS = (
+    "protenix_command",
+    "protenix_python",
+    "protenix_root",
+    "protenix_checkpoint_dir",
+    "ipsae_script",
+)
+_MOL1_ONLY_CLI_FLAGS = (
+    "cf_af3_bin",
+    "mol1_weights_dir",
+    "mol1_samples",
+    "mol1_recycles",
+    "mol1_steps",
+    "mol1_no_fp8",
+    "no_pose_gate",
+    "max_ib_rmsd",
+    "max_epitope_rmsd",
+    "min_fnat",
+    "mol1_batch_size",
+    "mol1_memory_gb",
+    "mol1_timeout_seconds",
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -176,6 +223,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_models.set_defaults(func=_check_models)
 
+    check_mol1 = subparsers.add_parser(
+        "check-mol1",
+        help="check Mol-1 (cf-af3) validation dependencies",
+    )
+    _add_check_mol1_arguments(check_mol1)
+    check_mol1.add_argument("--gpu-id", default=None)
+    check_mol1.add_argument("--json", action="store_true", help="print JSON output")
+    check_mol1.set_defaults(func=_check_mol1)
+
     check_protenix = subparsers.add_parser(
         "check-protenix",
         help="check optional Protenix validation dependencies",
@@ -185,10 +241,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate_check_env = subparsers.add_parser(
         "validate-check-env",
-        help="alias for check-protenix",
+        help=(
+            "check validation dependencies (defaults to Mol-1; pass --model "
+            "protenix-v2 or Protenix flags to check Protenix)"
+        ),
     )
+    validate_check_env.add_argument(
+        "--model",
+        "--validate-model",
+        dest="model",
+        default=None,
+        help="validation model to check (defaults to mol-1)",
+    )
+    _add_check_mol1_arguments(validate_check_env)
     _add_check_protenix_arguments(validate_check_env)
-    validate_check_env.set_defaults(func=_check_protenix)
+    validate_check_env.set_defaults(func=_validate_check_env)
 
     launch = subparsers.add_parser(
         "launch",
@@ -420,6 +487,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="override RMSD agreement weight in final ranking; default 0.10",
     )
+    launch.add_argument(
+        "--validate-model",
+        default=None,
+        help="override validation model name (defaults to mol-1)",
+    )
+    _add_mol1_arguments(launch, include_timeout=True)
+    _add_design_optimization_arguments(launch)
     launch.set_defaults(func=_launch)
 
     validate_conditioning = subparsers.add_parser(
@@ -534,6 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
             "automatically recovered for resume; default max(90, 3*heartbeat)"
         ),
     )
+    _add_design_optimization_arguments(run)
     run.set_defaults(func=_run_campaign)
 
     run_multi = subparsers.add_parser(
@@ -594,6 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="reload local ESMFold2/ESMC runtime for each design shard",
     )
+    _add_design_optimization_arguments(run_multi)
     run_multi.set_defaults(func=_run_multi_campaign)
 
     status = subparsers.add_parser(
@@ -646,13 +722,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate_plan = subparsers.add_parser(
         "validate-plan",
-        help="plan optional Protenix validation tasks from completed critic rows",
+        help="plan validation tasks from completed critic rows (defaults to Mol-1)",
     )
     validate_plan.add_argument("campaign_dir", type=Path)
     validate_plan.add_argument(
         "--validate-model",
+        "--model",
+        dest="validate_model",
         default=None,
-        help="validation model name",
+        help="validation model name (defaults to mol-1)",
     )
     validate_plan.add_argument(
         "--validate-top-k",
@@ -669,6 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="filter validation planning by final ESMFold2 hotspot contact",
     )
+    _add_mol1_arguments(validate_plan, include_timeout=False)
     _add_validation_hash_arguments(validate_plan)
     validate_plan.add_argument("--max-attempts", type=int, default=None)
     validate_plan.set_defaults(func=_validate_plan)
@@ -740,15 +819,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate_run = subparsers.add_parser(
         "validate-run",
-        help="run pending validation tasks on one local GPU with Protenix",
+        help="run pending validation tasks on one local GPU (defaults to Mol-1)",
     )
     _add_validate_run_arguments(validate_run)
+    # The planning process supplies one model/hash pair per active evaluator.
+    validate_run.add_argument(
+        "--validation-config-hash",
+        dest="worker_config_hashes",
+        action="append",
+        nargs=2,
+        metavar=("MODEL", "HASH"),
+        help=argparse.SUPPRESS,
+    )
     validate_run.set_defaults(func=_validate_run)
 
     validate_run_multi = subparsers.add_parser(
         "validate-run-multi",
-        help="run one Protenix validation worker per GPU id",
-        description="run one Protenix validation worker per GPU id",
+        help="run one validation worker per GPU id",
+        description="run one validation worker per GPU id",
     )
     validate_run_multi.add_argument("campaign_dir", type=Path)
     validate_run_multi.add_argument(
@@ -908,13 +996,22 @@ def _add_validate_run_arguments(
     if include_campaign_dir:
         parser.add_argument("campaign_dir", type=Path)
     if include_worker_identity:
-        parser.add_argument("--worker-id", default="protenix-validation-worker-0")
+        parser.add_argument("--worker-id", default=None)
         parser.add_argument("--gpu-id", default=None)
     parser.add_argument(
         "--validate-model",
+        "--model",
+        dest="validate_model",
         default=None,
-        help="validation model name",
+        help="validation model name (defaults to mol-1)",
     )
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        default=False,
+        help="run pending validation tasks with the durable mock validator",
+    )
+    _add_mol1_arguments(parser, include_timeout=True)
     parser.add_argument(
         "--validation-batch-size",
         type=int,
@@ -1128,6 +1225,71 @@ def _add_validation_hash_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--token-limit", type=int, default=None)
 
 
+def _add_check_mol1_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cf-af3-bin", type=Path, default=None, help="path to cf-af3 executable")
+    parser.add_argument("--weights-dir", type=Path, default=None, help="Mol-1 weights directory")
+    parser.add_argument("--expected-sha256", default=None, help="expected SHA-256 of mol1.int8.bin.zst")
+    parser.add_argument("--verify-sha256", action="store_true", default=False, help="verify SHA-256 of mol1.int8.bin.zst")
+
+
+def _add_mol1_arguments(parser: argparse.ArgumentParser, *, include_timeout: bool) -> None:
+    parser.add_argument(
+        "--protenix",
+        action="store_true",
+        default=False,
+        help="also run Protenix (protenix-v2) as an additional evaluator alongside Mol-1",
+    )
+    for flag, typ, help_text in (
+        ("--cf-af3-bin", Path, "path to cf-af3 executable for Mol-1 validation"),
+        ("--mol1-weights-dir", Path, "Mol-1 weights directory (defaults to LOCALFOLD_WEIGHTS_DIR)"),
+        ("--mol1-samples", int, f"Mol-1 diffusion samples per seed (default {DEFAULT_MOL1_SAMPLES})"),
+        ("--mol1-recycles", int, f"Mol-1 trunk recycles (default {DEFAULT_MOL1_RECYCLES})"),
+        ("--mol1-steps", int, f"Mol-1 diffusion steps (default {DEFAULT_MOL1_STEPS})"),
+        ("--max-ib-rmsd", float, f"Mol-1 pose gate max interface-backbone RMSD in A (default {DEFAULT_MAX_IB_RMSD})"),
+        ("--max-epitope-rmsd", float, f"Mol-1 pose gate max epitope RMSD in A (default {DEFAULT_MAX_EPITOPE_RMSD})"),
+        ("--min-fnat", float, f"Mol-1 pose gate min fraction of native contacts (default {DEFAULT_MIN_FNAT})"),
+        ("--mol1-batch-size", int, f"Mol-1 tasks per cf-af3 batch invocation (default {DEFAULT_MOL1_BATCH_SIZE})"),
+        ("--mol1-memory-gb", int, "optional cf-af3 --memory limit in GB for Mol-1"),
+    ):
+        parser.add_argument(flag, type=typ, default=None, help=help_text)
+    parser.add_argument("--mol1-no-fp8", action="store_true", default=None, help="disable FP8 precision in Mol-1")
+    parser.add_argument("--no-pose-gate", action="store_true", default=None, help="disable interface pose gate in Mol-1")
+    if include_timeout:
+        parser.add_argument(
+            "--mol1-timeout-seconds",
+            type=int,
+            default=None,
+            help=f"timeout in seconds per Mol-1 cf-af3 invocation (default {DEFAULT_MOL1_TIMEOUT_SECONDS})",
+        )
+
+
+def _add_design_optimization_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--kernel-backend",
+        choices=tuple(sorted(KERNEL_BACKEND_ALIASES)),
+        default=None,
+        help="kernel backend (default: ariax; use --no-ariax-formers, cuequivariance, or stock to opt out)",
+    )
+    parser.add_argument(
+        "--no-ariax-formers",
+        action="store_true",
+        default=False,
+        help="opt out of default ariax-formers acceleration (falls back to cuequivariance on CUDA or stock PyTorch)",
+    )
+    parser.add_argument(
+        "--early-exit",
+        choices=tuple(sorted(EARLY_EXIT_MODES)),
+        default=None,
+        help="trajectory early-exit mode (off, shadow, safe, balanced)",
+    )
+    parser.add_argument(
+        "--design-batch-size",
+        type=_parse_positive_int,
+        default=None,
+        help="positive batch size for design trajectory execution",
+    )
+
+
 def _add_check_protenix_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--protenix-command",
@@ -1190,6 +1352,10 @@ def _check_config(args: argparse.Namespace) -> int:
     result = check_campaign_config(args.config, output_override=args.out)
     _print_config_check(result)
     if not result.ok or result.config is None:
+        if getattr(result, "validation_error", False):
+            print("validation_config: invalid")
+            for error in result.errors:
+                print(f"  {error}")
         return 1
     try:
         _validation_yaml_defaults_for_config(args.config)
@@ -1281,6 +1447,74 @@ def _check_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_mol1(args: argparse.Namespace) -> int:
+    result = check_mol1_environment(
+        cf_af3_binary=args.cf_af3_bin,
+        weights_dir=args.weights_dir,
+        expected_sha256=args.expected_sha256,
+        verify_sha256=bool(getattr(args, "verify_sha256", False)),
+        gpu_id=args.gpu_id,
+    )
+    if args.json:
+        print(result.to_json())
+    else:
+        _print_protenix_check(result)
+    return 0 if result.ok else 1
+
+
+def _validate_check_env(args: argparse.Namespace) -> int:
+    explicit_model = getattr(args, "model", None)
+    if explicit_model is not None and str(explicit_model).strip():
+        effective_model = str(explicit_model).strip()
+    elif _has_explicit_protenix_cli_flags(args):
+        effective_model = PROTENIX_VALIDATE_MODEL
+    else:
+        effective_model = DEFAULT_VALIDATE_MODEL
+
+    if is_mol1_model(effective_model):
+        result = check_validation_environment(
+            effective_model,
+            cf_af3_binary=getattr(args, "cf_af3_bin", None),
+            weights_dir=getattr(args, "weights_dir", None),
+            expected_sha256=getattr(args, "expected_sha256", None),
+            verify_sha256=bool(getattr(args, "verify_sha256", False)),
+            gpu_id=args.gpu_id,
+        )
+        if args.json:
+            print(result.to_json())
+        else:
+            _print_protenix_check(result)
+        return 0 if result.ok else 1
+
+    if args.protenix_command is not None and args.protenix_python is not None:
+        print("error: use --protenix-command or --protenix-python, not both")
+        return 2
+    command = None
+    if args.protenix_command is not None:
+        command = tuple(shlex.split(args.protenix_command))
+        if not command:
+            print("error: --protenix-command cannot be empty")
+            return 2
+    protenix_python = args.protenix_python
+    if command is None and protenix_python is None:
+        protenix_python = _default_protenix_python()
+    checkpoint_dir = args.protenix_checkpoint_dir or _default_protenix_checkpoint_dir()
+    result = check_validation_environment(
+        effective_model,
+        protenix_command=command,
+        protenix_python=protenix_python,
+        protenix_root=args.protenix_root,
+        checkpoint_dir=checkpoint_dir,
+        ipsae_script_path=args.ipsae_script,
+        gpu_id=args.gpu_id,
+    )
+    if args.json:
+        print(result.to_json())
+    else:
+        _print_protenix_check(result)
+    return 0 if result.ok else 1
+
+
 def _check_protenix(args: argparse.Namespace) -> int:
     if args.protenix_command is not None and args.protenix_python is not None:
         print("error: use --protenix-command or --protenix-python, not both")
@@ -1362,7 +1596,7 @@ def _launch_config_path(config_path: Path, args: argparse.Namespace) -> int:
     check_result = check_campaign_config(config_path, output_override=args.out)
     _print_config_check(check_result)
     if not check_result.ok:
-        return 1
+        return 2 if getattr(check_result, "validation_error", False) else 1
     try:
         _validation_yaml_defaults_for_config(config_path)
     except ValueError as exc:
@@ -1405,20 +1639,23 @@ def _run_launch_pipeline(campaign_dir: Path, args: argparse.Namespace) -> int:
             flush=True,
         )
         with msa_pool:
-            result = run_multi_campaign(
-                campaign_dir,
-                esm_repo=args.esm_repo,
-                gpu_ids=args.gpus,
-                worker_prefix=args.worker_prefix,
-                max_shards_per_worker=args.max_shards_per_worker,
-                poll_interval_seconds=args.poll_interval,
-                heartbeat_interval_seconds=args.heartbeat_interval,
-                stale_after_seconds=args.stale_timeout,
-                disable_hf_xet=not args.enable_hf_xet,
-                disable_local_runtime_cache=getattr(
-                    args, "disable_local_runtime_cache", False
-                ),
-            )
+            extra_env = _design_optimization_env_overrides(args) or None
+            with _design_optimization_env(args):
+                result = run_multi_campaign(
+                    campaign_dir,
+                    esm_repo=args.esm_repo,
+                    gpu_ids=args.gpus,
+                    worker_prefix=args.worker_prefix,
+                    max_shards_per_worker=args.max_shards_per_worker,
+                    poll_interval_seconds=args.poll_interval,
+                    heartbeat_interval_seconds=args.heartbeat_interval,
+                    stale_after_seconds=args.stale_timeout,
+                    disable_hf_xet=not args.enable_hf_xet,
+                    disable_local_runtime_cache=getattr(
+                        args, "disable_local_runtime_cache", False
+                    ),
+                    extra_env=extra_env,
+                )
         _print_run_multi_result(result)
         _print_launch_validation_msa_result(msa_pool)
         if not result.ok:
@@ -1432,7 +1669,9 @@ def _run_launch_pipeline(campaign_dir: Path, args: argparse.Namespace) -> int:
         flush=True,
     )
     with msa_pool:
-        with _local_runtime_cache_disabled_if_requested(args):
+        with _local_runtime_cache_disabled_if_requested(args), _design_optimization_env(
+            args
+        ):
             result = run_campaign(
                 campaign_dir,
                 esm_repo=args.esm_repo,
@@ -1496,7 +1735,12 @@ def _launch_validation_msa_worker_pool(
 ) -> "_LaunchValidationMsaWorkerPool":
     count = args.validation_msa_workers
     if count is None:
-        count = 1 if _launch_should_run_validation(campaign_dir, args) else 0
+        if _launch_should_run_validation(campaign_dir, args) and _launch_validation_needs_msa_prefetch(
+            campaign_dir, args
+        ):
+            count = 1
+        else:
+            count = 0
     if count < 0:
         raise ValueError("--validation-msa-workers must be non-negative")
     if args.validation_msa_poll_interval <= 0:
@@ -1509,6 +1753,21 @@ def _launch_validation_msa_worker_pool(
         max_requests_per_minute=args.msa_max_requests_per_minute,
         poll_interval_seconds=args.validation_msa_poll_interval,
     )
+
+
+def _launch_validation_needs_msa_prefetch(
+    campaign_dir: Path,
+    args: argparse.Namespace,
+) -> bool:
+    try:
+        merged = _with_validation_yaml_defaults(
+            _launch_validation_args(args, campaign_dir),
+            mode="plan",
+        )
+        models = _resolved_validation_models_from_args(merged)
+    except ValueError:
+        return True
+    return not all(is_mol1_model(model) for model in models)
 
 
 def _is_campaign_dir(path: Path) -> bool:
@@ -1534,7 +1793,11 @@ def _launch_should_run_validation(
 ) -> bool:
     if getattr(args, "skip_validation", False):
         return False
-    return bool(_validation_yaml_mapping(campaign_dir))
+    return bool(
+        _validation_yaml_mapping(campaign_dir)
+        or getattr(args, "protenix", False)
+        or getattr(args, "validate_model", None)
+    )
 
 
 def _launch_validation_args(
@@ -1545,7 +1808,7 @@ def _launch_validation_args(
     values.update(
         {
             "campaign_dir": campaign_dir,
-            "worker_id": "protenix-validation-worker-0",
+            "worker_id": None,
             "worker_prefix": "validation-gpu",
             "max_tasks_per_worker": None,
             "max_tasks": None,
@@ -1558,7 +1821,22 @@ def _launch_validation_args(
             "skip_report": False,
             "skip_analysis": getattr(args, "skip_analysis", False),
             "analysis_top_k": getattr(args, "analysis_top_k", None),
-            "validate_model": None,
+            "validate_model": getattr(args, "validate_model", None),
+            "mock": False,
+            "protenix": bool(getattr(args, "protenix", False)),
+            "cf_af3_bin": getattr(args, "cf_af3_bin", None),
+            "mol1_weights_dir": getattr(args, "mol1_weights_dir", None),
+            "mol1_samples": getattr(args, "mol1_samples", None),
+            "mol1_recycles": getattr(args, "mol1_recycles", None),
+            "mol1_steps": getattr(args, "mol1_steps", None),
+            "mol1_no_fp8": getattr(args, "mol1_no_fp8", None),
+            "no_pose_gate": getattr(args, "no_pose_gate", None),
+            "max_ib_rmsd": getattr(args, "max_ib_rmsd", None),
+            "max_epitope_rmsd": getattr(args, "max_epitope_rmsd", None),
+            "min_fnat": getattr(args, "min_fnat", None),
+            "mol1_batch_size": getattr(args, "mol1_batch_size", None),
+            "mol1_memory_gb": getattr(args, "mol1_memory_gb", None),
+            "mol1_timeout_seconds": getattr(args, "mol1_timeout_seconds", None),
             "validation_batch_size": None,
             "min_validation_iptm": getattr(args, "min_iptm", None),
             "min_validation_ipsae": None,
@@ -1834,6 +2112,16 @@ def _generated_launch_config(args: argparse.Namespace) -> dict:
         campaign["critics"] = [model_name]
     if args.steps is not None:
         campaign["steps"] = args.steps
+    no_ariax = bool(getattr(args, "no_ariax_formers", False))
+    if getattr(args, "kernel_backend", None) is not None:
+        resolved_kb = resolve_kernel_backend_name(args.kernel_backend)
+        if no_ariax and resolved_kb == "ariax":
+            raise ValueError("cannot combine --no-ariax-formers with --kernel-backend ariax")
+        campaign["kernel_backend"] = resolved_kb
+    if getattr(args, "early_exit", None) is not None:
+        campaign["early_exit_mode"] = args.early_exit
+    if getattr(args, "design_batch_size", None) is not None:
+        campaign["design_batch_size"] = args.design_batch_size
 
     loss: dict[str, object] = {}
     contact_mode = args.binder_target_contact_mode
@@ -2083,7 +2371,7 @@ def _run_campaign(args: argparse.Namespace) -> int:
         file=sys.stderr,
         flush=True,
     )
-    with _local_runtime_cache_disabled_if_requested(args):
+    with _local_runtime_cache_disabled_if_requested(args), _design_optimization_env(args):
         result = run_campaign(
             args.campaign_dir,
             esm_repo=args.esm_repo,
@@ -2121,23 +2409,55 @@ def _run_multi_campaign(args: argparse.Namespace) -> int:
         flush=True,
     )
     with msa_pool:
-        result = run_multi_campaign(
-            args.campaign_dir,
-            esm_repo=args.esm_repo,
-            gpu_ids=args.gpus,
-            worker_prefix=args.worker_prefix,
-            max_shards_per_worker=args.max_shards_per_worker,
-            poll_interval_seconds=args.poll_interval,
-            heartbeat_interval_seconds=args.heartbeat_interval,
-            stale_after_seconds=args.stale_timeout,
-            disable_hf_xet=not args.enable_hf_xet,
-            disable_local_runtime_cache=getattr(
-                args, "disable_local_runtime_cache", False
-            ),
-        )
+        extra_env = _design_optimization_env_overrides(args) or None
+        with _design_optimization_env(args):
+            result = run_multi_campaign(
+                args.campaign_dir,
+                esm_repo=args.esm_repo,
+                gpu_ids=args.gpus,
+                worker_prefix=args.worker_prefix,
+                max_shards_per_worker=args.max_shards_per_worker,
+                poll_interval_seconds=args.poll_interval,
+                heartbeat_interval_seconds=args.heartbeat_interval,
+                stale_after_seconds=args.stale_timeout,
+                disable_hf_xet=not args.enable_hf_xet,
+                disable_local_runtime_cache=getattr(
+                    args, "disable_local_runtime_cache", False
+                ),
+                extra_env=extra_env,
+            )
     _print_run_multi_result(result)
     _print_launch_validation_msa_result(msa_pool)
     return 0 if result.ok else 1
+
+
+def _design_optimization_env_overrides(args: argparse.Namespace) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    no_ariax = bool(getattr(args, "no_ariax_formers", False))
+    kernel_backend = getattr(args, "kernel_backend", None)
+    if kernel_backend is not None:
+        resolved_kb = resolve_kernel_backend_name(kernel_backend)
+        if no_ariax and resolved_kb == "ariax":
+            raise ValueError("cannot combine --no-ariax-formers with --kernel-backend ariax")
+        overrides[_KERNEL_BACKEND_ENV] = resolved_kb
+    if no_ariax:
+        overrides["AFM_DISABLE"] = "1"
+    early_exit = getattr(args, "early_exit", None)
+    if early_exit is not None:
+        overrides[_EARLY_EXIT_MODE_ENV] = str(early_exit)
+    design_batch_size = getattr(args, "design_batch_size", None)
+    if design_batch_size is not None:
+        overrides[_DESIGN_BATCH_SIZE_ENV] = str(int(design_batch_size))
+    return overrides
+
+
+def _design_optimization_env(
+    args: argparse.Namespace,
+) -> AbstractContextManager[None]:
+    stack = ExitStack()
+    for name, value in _design_optimization_env_overrides(args).items():
+        stack.enter_context(_temporary_env(name, value))
+    return stack
 
 
 def _local_runtime_cache_disabled_if_requested(
@@ -2241,23 +2561,43 @@ def _export(args: argparse.Namespace) -> int:
 def _validate_plan(args: argparse.Namespace) -> int:
     try:
         args = _with_validation_yaml_defaults(args, mode="plan")
+        models = _resolved_validation_models_from_args(args)
+        configs = [
+            _validation_plan_config_from_args(
+                _resolve_validation_args_for_model(
+                    args,
+                    model_name=model_name,
+                    mode="plan",
+                ),
+                model_name=model_name,
+            )
+            for model_name in models
+        ]
     except ValueError as exc:
         print(f"error: {exc}")
         return 2
-    try:
-        result = plan_validation_tasks(
-            args.campaign_dir,
-            config=_validation_plan_config_from_args(args),
-        )
-    except ValueError as exc:
-        print(f"error: {exc}")
-        return 2
-    print(f"validation_model: {result.model_name}")
-    print(f"validation_config_hash: {result.validation_config_hash}")
-    print(f"candidate_pool: {result.candidate_count}")
-    print(f"selected: {result.selected_count}")
-    print(f"created: {result.created_count}")
-    print(f"existing: {result.existing_count}")
+    for index, config in enumerate(configs):
+        try:
+            result = plan_validation_tasks(
+                args.campaign_dir,
+                config=config,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}")
+            return 2
+        if index == 0:
+            print(f"validation_model: {result.model_name}")
+            print(f"validation_config_hash: {result.validation_config_hash}")
+            print(f"candidate_pool: {result.candidate_count}")
+            print(f"selected: {result.selected_count}")
+            print(f"created: {result.created_count}")
+            print(f"existing: {result.existing_count}")
+        else:
+            print(f"additional_validation_model: {result.model_name}")
+            print(f"additional_validation_config_hash: {result.validation_config_hash}")
+            print(f"additional_selected: {result.selected_count}")
+            print(f"additional_created: {result.created_count}")
+            print(f"additional_existing: {result.existing_count}")
     return 0
 
 
@@ -2329,15 +2669,118 @@ def _validate_run_mock(args: argparse.Namespace) -> int:
     return 0
 
 
-def _validate_run(args: argparse.Namespace) -> int:
+def _validate_run(
+    args: argparse.Namespace,
+    *,
+    validation_config_hashes: Mapping[str, str] | None = None,
+) -> int:
+    if getattr(args, "mock", False):
+        result = run_mock_validation(
+            args.campaign_dir,
+            worker_id=getattr(args, "worker_id", None) or "mock-validation-worker-0",
+            gpu_id=args.gpu_id,
+            max_tasks=args.max_tasks,
+        )
+        print(f"completed validation tasks: {result.completed_tasks}")
+        print(f"recorded structures: {result.recorded_structures}")
+        if result.skipped_no_pending:
+            print("no pending validation tasks")
+        return 0
+
     try:
-        args = _with_validation_yaml_defaults(args, mode="run")
-        config = _protenix_runner_config_from_args(args)
+        merged_args = _with_validation_yaml_defaults(args, mode="run")
+        models = _resolved_validation_models_from_args(merged_args)
+        worker_hashes = getattr(args, "worker_config_hashes", None)
+        if validation_config_hashes is None and worker_hashes:
+            validation_config_hashes = dict(worker_hashes)
+        if (
+            validation_config_hashes is not None
+            and set(validation_config_hashes) != set(models)
+        ):
+            raise ValueError("validation config hashes must match the selected models")
     except ValueError as exc:
         print(f"error: {exc}")
         return 2
 
-    if not args.no_validation_preflight:
+    for model_name in models:
+        model_args = _resolve_validation_args_for_model(
+            merged_args,
+            model_name=model_name,
+            mode="run",
+        )
+        model_hash = (
+            validation_config_hashes.get(model_name)
+            if validation_config_hashes is not None
+            else None
+        )
+        status = _run_single_validation_model(
+            model_args,
+            model_name=model_name,
+            validation_config_hash=model_hash,
+        )
+        if status != 0:
+            return status
+    return 0
+
+
+def _run_single_validation_model(
+    args: argparse.Namespace,
+    *,
+    model_name: str,
+    validation_config_hash: str | None = None,
+) -> int:
+    if is_mol1_model(model_name):
+        try:
+            mol1_config = _mol1_runner_config_from_args(
+                args,
+                model_name=model_name,
+                validation_config_hash=validation_config_hash,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}")
+            return 2
+
+        if not getattr(args, "no_validation_preflight", False):
+            preflight = check_mol1_environment(
+                cf_af3_binary=mol1_config.cf_af3_binary,
+                weights_dir=mol1_config.weights_dir,
+                gpu_id=args.gpu_id,
+            )
+            if not preflight.ok:
+                print("Mol-1 validation preflight: failed")
+                _print_protenix_check(preflight)
+                return 1
+
+        worker_id = getattr(args, "worker_id", None) or "mol1-validation-worker-0"
+        print(
+            "running Mol-1 validation worker (cf-af3 --model=mol1)",
+            file=sys.stderr,
+            flush=True,
+        )
+        result = run_local_mol1_validation(
+            args.campaign_dir,
+            worker_id=worker_id,
+            gpu_id=args.gpu_id,
+            config=mol1_config,
+        )
+        _print_validation_run_result(result)
+        return 0 if result.failed_tasks == 0 else 1
+
+    if not is_protenix_model(model_name):
+        print(f"error: unsupported validation model: {model_name}")
+        return 2
+
+    try:
+        config = _protenix_runner_config_from_args(
+            args,
+            model_name=model_name,
+            validation_config_hash=validation_config_hash,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    if not getattr(args, "no_validation_preflight", False):
         preflight = check_protenix_environment(
             protenix_command=config.protenix_command,
             protenix_root=config.protenix_root,
@@ -2354,6 +2797,7 @@ def _validate_run(args: argparse.Namespace) -> int:
             _print_protenix_check(preflight)
             return 1
 
+    worker_id = getattr(args, "worker_id", None) or "protenix-validation-worker-0"
     print(
         "running Protenix validation worker; first run may load large "
         "checkpoint files before GPU memory increases",
@@ -2362,7 +2806,7 @@ def _validate_run(args: argparse.Namespace) -> int:
     )
     result = run_local_protenix_validation(
         args.campaign_dir,
-        worker_id=args.worker_id,
+        worker_id=worker_id,
         gpu_id=args.gpu_id,
         config=config,
     )
@@ -2468,7 +2912,7 @@ def _validate_run_multi(args: argparse.Namespace) -> int:
 
     _print_effective_validation_batch_size(args)
     print(
-        "running one Protenix validation worker per GPU",
+        "running one validation worker per GPU",
         file=sys.stderr,
         flush=True,
     )
@@ -2551,8 +2995,41 @@ def _validate(args: argparse.Namespace) -> int:
 def _run_validation_lifecycle(args: argparse.Namespace) -> int:
     try:
         args = _with_validation_yaml_defaults(args, mode="run")
-        plan_config = _validation_plan_config_from_args(args)
-        _protenix_runner_config_from_args(args)
+        models = _resolved_validation_models_from_args(args)
+        model_args_by_name = {
+            model_name: _resolve_validation_args_for_model(
+                args,
+                model_name=model_name,
+                mode="run",
+            )
+            for model_name in models
+        }
+        if len(models) == 1:
+            plan_configs = [
+                _validation_plan_config_from_args(model_args_by_name[models[0]])
+            ]
+        else:
+            plan_configs = [
+                _validation_plan_config_from_args(
+                    model_args_by_name[model_name],
+                    model_name=model_name,
+                )
+                for model_name in models
+            ]
+        for model_name, plan_config in zip(models, plan_configs):
+            model_args = model_args_by_name[model_name]
+            if is_mol1_model(model_name):
+                _mol1_runner_config_from_args(
+                    model_args,
+                    model_name=model_name,
+                    validation_config_hash=plan_config.validation_config_hash,
+                )
+            elif is_protenix_model(model_name):
+                _protenix_runner_config_from_args(
+                    model_args,
+                    model_name=model_name,
+                    validation_config_hash=plan_config.validation_config_hash,
+                )
         if args.gpus is not None and args.gpu_id is not None:
             print("error: use --gpu-id or --gpus, not both")
             return 2
@@ -2563,11 +3040,23 @@ def _run_validation_lifecycle(args: argparse.Namespace) -> int:
         print(f"error: {exc}")
         return 2
 
-    if not args.skip_msa_plan:
+    needs_protenix_msa = any(is_protenix_model(model_name) for model_name in models)
+    if needs_protenix_msa and not args.skip_msa_plan:
+        msa_plan_model, msa_plan_config = next(
+            (
+                (model_name, cfg)
+                for model_name, cfg in zip(models, plan_configs)
+                if is_protenix_model(model_name)
+            ),
+            (models[0], plan_configs[0]),
+        )
         msa_plan = plan_msa_prefetch(
             args.campaign_dir,
-            validation_config_hash=plan_config.validation_config_hash,
-            validation_config_override=_validation_prefetch_config_from_args(args),
+            model_name=msa_plan_model,
+            validation_config_hash=msa_plan_config.validation_config_hash,
+            validation_config_override=_validation_prefetch_config_from_args(
+                model_args_by_name[msa_plan_model]
+            ),
             log=lambda message: print(message),
         )
         print(f"msa_candidates: {msa_plan.candidate_count}")
@@ -2575,7 +3064,7 @@ def _run_validation_lifecycle(args: argparse.Namespace) -> int:
         print(f"existing_msa_jobs: {msa_plan.existing_jobs}")
         print(f"skipped_msa_candidates: {msa_plan.skipped_candidates}")
 
-    if not args.skip_msa_run:
+    if needs_protenix_msa and not args.skip_msa_run:
         msa_run = run_msa_prefetch_worker(
             args.campaign_dir,
             worker_id="validate-msa-worker-0",
@@ -2591,20 +3080,34 @@ def _run_validation_lifecycle(args: argparse.Namespace) -> int:
         if msa_run.failed_jobs:
             return 1
 
-    try:
-        plan_result = plan_validation_tasks(
-            args.campaign_dir,
-            config=plan_config,
+    active_hashes: dict[str, str] = {}
+    for index, (model_name, plan_config) in enumerate(zip(models, plan_configs)):
+        try:
+            plan_result = plan_validation_tasks(
+                args.campaign_dir,
+                config=plan_config,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}")
+            return 2
+        active_hashes[str(plan_result.model_name or model_name)] = str(
+            plan_result.validation_config_hash
         )
-    except ValueError as exc:
-        print(f"error: {exc}")
-        return 2
-    print(f"validation_model: {plan_result.model_name}")
-    print(f"validation_config_hash: {plan_result.validation_config_hash}")
-    print(f"candidate_pool: {plan_result.candidate_count}")
-    print(f"selected: {plan_result.selected_count}")
-    print(f"created: {plan_result.created_count}")
-    print(f"existing: {plan_result.existing_count}")
+        if index == 0:
+            print(f"validation_model: {plan_result.model_name}")
+            print(f"validation_config_hash: {plan_result.validation_config_hash}")
+            print(f"candidate_pool: {plan_result.candidate_count}")
+            print(f"selected: {plan_result.selected_count}")
+            print(f"created: {plan_result.created_count}")
+            print(f"existing: {plan_result.existing_count}")
+        else:
+            print(f"additional_validation_model: {plan_result.model_name}")
+            print(
+                f"additional_validation_config_hash: {plan_result.validation_config_hash}"
+            )
+            print(f"additional_selected: {plan_result.selected_count}")
+            print(f"additional_created: {plan_result.created_count}")
+            print(f"additional_existing: {plan_result.existing_count}")
 
     if args.gpus is not None:
         try:
@@ -2617,10 +3120,13 @@ def _run_validation_lifecycle(args: argparse.Namespace) -> int:
             return 2
         _print_effective_validation_batch_size(args)
         print(
-            "running one Protenix validation worker per GPU",
+            "running one validation worker per GPU",
             file=sys.stderr,
             flush=True,
         )
+        worker_args = _validation_worker_args(args)
+        for model_name, config_hash in active_hashes.items():
+            worker_args.extend(["--validation-config-hash", model_name, config_hash])
         run_result = run_multi_validation(
             args.campaign_dir,
             gpu_ids=args.gpus,
@@ -2629,13 +3135,17 @@ def _run_validation_lifecycle(args: argparse.Namespace) -> int:
             poll_interval_seconds=args.poll_interval,
             heartbeat_interval_seconds=args.heartbeat_interval,
             stale_after_seconds=args.stale_timeout,
-            worker_args=_validation_worker_args(args),
+            worker_args=worker_args,
         )
         _print_validation_multi_result(run_result)
         if not run_result.ok:
             return 1
     else:
-        run_status = _validate_run(args)
+        run_status = (
+            _validate_run(args, validation_config_hashes=active_hashes)
+            if _callable_accepts_kwarg(_validate_run, "validation_config_hashes")
+            else _validate_run(args)
+        )
         if run_status != 0:
             return run_status
 
@@ -2645,19 +3155,31 @@ def _run_validation_lifecycle(args: argparse.Namespace) -> int:
         return 1
 
     if not args.skip_report:
-        report = report_validation(args.campaign_dir)
+        report_kwargs: dict[str, Any] = {}
+        if active_hashes and _callable_accepts_kwarg(
+            report_validation, "active_validation_config_hashes"
+        ):
+            report_kwargs["active_validation_config_hashes"] = active_hashes
+        report = report_validation(args.campaign_dir, **report_kwargs)
         _print_validation_report_result(report)
     if not args.skip_analysis:
         try:
-            analysis = analyze_campaign(
-                args.campaign_dir,
-                top_k=args.analysis_top_k,
-                max_binder_rmsd_angstrom=getattr(
+            analysis_kwargs: dict[str, Any] = {
+                "top_k": args.analysis_top_k,
+                "max_binder_rmsd_angstrom": getattr(
                     args,
                     "analysis_max_binder_rmsd_angstrom",
                     None,
                 ),
-                rmsd_weight=getattr(args, "analysis_rmsd_weight", None),
+                "rmsd_weight": getattr(args, "analysis_rmsd_weight", None),
+            }
+            if active_hashes and _callable_accepts_kwarg(
+                analyze_campaign, "active_validation_config_hashes"
+            ):
+                analysis_kwargs["active_validation_config_hashes"] = active_hashes
+            analysis = analyze_campaign(
+                args.campaign_dir,
+                **analysis_kwargs,
             )
         except ValueError as exc:
             print(f"error: {exc}")
@@ -2690,6 +3212,24 @@ def _validation_lifecycle_error(campaign_dir: str | Path) -> str | None:
     return "validation lifecycle is not cleanly terminal: " + "; ".join(problems)
 
 
+def _callable_accepts_kwarg(func: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _supports_validation_config_hash(cls: type[Any]) -> bool:
+    fields = getattr(cls, "__dataclass_fields__", None)
+    return bool(
+        hasattr(cls, "validation_config_hash")
+        or (isinstance(fields, dict) and "validation_config_hash" in fields)
+    )
+
+
 def _with_validation_yaml_defaults(
     args: argparse.Namespace,
     *,
@@ -2697,9 +3237,39 @@ def _with_validation_yaml_defaults(
 ) -> argparse.Namespace:
     defaults = _validation_yaml_defaults(args.campaign_dir)
     merged = argparse.Namespace(**vars(args))
+    if getattr(args, "_validation_defaults_applied", False):
+        merged._base_validation_args = getattr(args, "_base_validation_args", args)
+        merged._explicit_cli_names = getattr(args, "_explicit_cli_names", frozenset())
+        merged._explicit_cli_seeds = bool(getattr(args, "_explicit_cli_seeds", False))
+        merged._explicit_cli_use_template = bool(
+            getattr(args, "_explicit_cli_use_template", False)
+        )
+        merged._explicit_cli_use_msa = bool(
+            getattr(args, "_explicit_cli_use_msa", False)
+        )
+    else:
+        raw_snapshot = {
+            key: value for key, value in vars(args).items() if not key.startswith("_")
+        }
+        merged._base_validation_args = argparse.Namespace(**raw_snapshot)
+        merged._explicit_cli_names = frozenset(
+            name
+            for name, value in raw_snapshot.items()
+            if value is not None and (name != "protenix" or bool(value))
+        )
+        merged._explicit_cli_seeds = getattr(args, "seeds", None) is not None
+        merged._explicit_cli_use_template = getattr(args, "use_template", None) is not None
+        merged._explicit_cli_use_msa = getattr(args, "use_msa", None) is not None
+    merged._validation_defaults_applied = True
     for name, value in defaults.items():
         if getattr(merged, name, None) is None:
             setattr(merged, name, value)
+    if getattr(merged, "validate_model", None) is None:
+        setattr(
+            merged,
+            "validate_model",
+            _infer_validation_model(args, campaign_dir=args.campaign_dir, mode=mode),
+        )
     for name, value in _validation_builtin_defaults(mode=mode).items():
         if name == "protenix_python" and getattr(merged, "protenix_command", None):
             continue
@@ -2708,9 +3278,119 @@ def _with_validation_yaml_defaults(
     return merged
 
 
+def _resolve_validation_args_for_model(
+    base_args: argparse.Namespace,
+    *,
+    model_name: str,
+    campaign_config: Any = None,
+    mode: str = "run",
+) -> argparse.Namespace:
+    del campaign_config
+    if getattr(base_args, "_validation_defaults_applied", False):
+        resolved = _with_validation_yaml_defaults(
+            getattr(base_args, "_base_validation_args", base_args), mode=mode
+        )
+        for attr in (
+            "validation_batch_size",
+            "validation_max_batch_size",
+            "validation_ready_task_count",
+            "validation_worker_count",
+        ):
+            if attr in vars(base_args) and (
+                attr != "validation_batch_size"
+                or getattr(base_args, "validation_max_batch_size", None) is not None
+            ):
+                setattr(resolved, attr, getattr(base_args, attr))
+    else:
+        resolved = argparse.Namespace(**vars(base_args))
+    resolved.validate_model = model_name
+    explicit = getattr(resolved, "_explicit_cli_names", frozenset())
+    if is_mol1_model(model_name):
+        if not getattr(resolved, "_explicit_cli_seeds", False) and hasattr(resolved, "mol1_seeds"):
+            resolved.seeds = getattr(resolved, "mol1_seeds", None) or ",".join(
+                str(s) for s in DEFAULT_MOL1_SEEDS
+            )
+        if not getattr(resolved, "_explicit_cli_use_template", False) and hasattr(resolved, "mol1_use_template"):
+            resolved.use_template = getattr(resolved, "mol1_use_template", None) or "auto"
+        if not getattr(resolved, "_explicit_cli_use_msa", False) and hasattr(resolved, "mol1_use_msa"):
+            resolved.use_msa = getattr(resolved, "mol1_use_msa", None)
+        for cli_attr, mol1_attr in (
+            ("msa_server", "mol1_msa_server"),
+            ("target_msa_dir", "mol1_target_msa_dir"),
+            ("target_msa_map_csv", "mol1_target_msa_map_csv"),
+            ("msa_cache_root", "mol1_msa_cache_root"),
+        ):
+            val = getattr(resolved, mol1_attr, None)
+            if cli_attr not in explicit and val is not None:
+                setattr(resolved, cli_attr, val)
+    return resolved
+
+
+def _infer_validation_model(
+    args: argparse.Namespace,
+    *,
+    campaign_dir: Path,
+    mode: str,
+) -> str:
+    if _has_explicit_mol1_cli_flags(args):
+        return MOL1_VALIDATE_MODEL
+    if _has_explicit_protenix_cli_flags(args) and not getattr(args, "protenix", False):
+        return PROTENIX_VALIDATE_MODEL
+    if mode == "run":
+        pending_models = _pending_validation_model_names(Path(campaign_dir))
+        if any(is_mol1_model(model) for model in pending_models):
+            return next(model for model in pending_models if is_mol1_model(model))
+        if any(is_protenix_model(model) for model in pending_models):
+            return next(model for model in pending_models if is_protenix_model(model))
+    return DEFAULT_VALIDATE_MODEL
+
+
+def _has_explicit_protenix_cli_flags(args: argparse.Namespace) -> bool:
+    return any(getattr(args, name, None) is not None for name in _PROTENIX_ONLY_CLI_FLAGS)
+
+
+def _has_explicit_mol1_cli_flags(args: argparse.Namespace) -> bool:
+    return any(getattr(args, name, None) is not None for name in _MOL1_ONLY_CLI_FLAGS)
+
+
+def _pending_validation_model_names(campaign_dir: Path) -> tuple[str, ...]:
+    db_path = campaign_dir / "campaign.sqlite"
+    if not db_path.exists():
+        return ()
+    conn = connect_database(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT model_name
+            FROM validation_tasks
+            WHERE status = 'pending'
+            ORDER BY model_name
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    return tuple(str(row["model_name"]) for row in rows if row["model_name"])
+
+
+def _resolved_validation_models_from_args(args: argparse.Namespace) -> tuple[str, ...]:
+    primary = getattr(args, "validate_model", None) or DEFAULT_VALIDATE_MODEL
+    models: list[str] = [str(primary)]
+    for extra in getattr(args, "additional_validation_models", ()) or ():
+        text = str(extra).strip()
+        if text and text not in models:
+            models.append(text)
+    if getattr(args, "protenix", False) and not any(
+        is_protenix_model(model) for model in models
+    ):
+        models.append(PROTENIX_VALIDATE_MODEL)
+    return tuple(models)
+
+
 def _validation_builtin_defaults(*, mode: str) -> dict[str, Any]:
     values: dict[str, Any] = {
         "validate_model": DEFAULT_VALIDATE_MODEL,
+        "additional_validation_models": (),
+        "protenix": False,
         "min_esm_iptm": DEFAULT_MIN_IPTM,
         "min_validation_iptm": DEFAULT_MIN_IPTM,
         "min_validation_ipsae": None,
@@ -2719,6 +3399,32 @@ def _validation_builtin_defaults(*, mode: str) -> dict[str, Any]:
     }
     if mode in {"plan", "run"}:
         values.update(_validation_hash_builtin_defaults())
+        values.update(
+            {
+                "cf_af3_bin": None,
+                "mol1_weights_dir": None,
+                "mol1_seeds": ",".join(str(seed) for seed in DEFAULT_MOL1_SEEDS),
+                "mol1_samples": DEFAULT_MOL1_SAMPLES,
+                "mol1_recycles": DEFAULT_MOL1_RECYCLES,
+                "mol1_steps": DEFAULT_MOL1_STEPS,
+                "mol1_no_fp8": False,
+                "no_pose_gate": False,
+                "max_ib_rmsd": DEFAULT_MAX_IB_RMSD,
+                "max_epitope_rmsd": DEFAULT_MAX_EPITOPE_RMSD,
+                "min_fnat": DEFAULT_MIN_FNAT,
+                "mol1_batch_size": DEFAULT_MOL1_BATCH_SIZE,
+                "mol1_memory_gb": None,
+                "mol1_require_complete_samples": True,
+                "mol1_use_template": "auto",
+                "mol1_use_msa": None,
+                "mol1_msa_server": None,
+                "mol1_target_msa_dir": None,
+                "mol1_target_msa_map_csv": None,
+                "mol1_msa_cache_root": None,
+                "mol1_scratch_root": None,
+                "mol1_keep_debug": False,
+            }
+        )
     if mode == "run":
         values.update(
             {
@@ -2727,6 +3433,7 @@ def _validation_builtin_defaults(*, mode: str) -> dict[str, Any]:
                 "keep_validation_debug": False,
                 "no_validation_preflight": False,
                 "timeout_seconds": 7200,
+                "mol1_timeout_seconds": DEFAULT_MOL1_TIMEOUT_SECONDS,
                 "heartbeat_interval": 30.0,
             }
         )
@@ -2773,16 +3480,28 @@ def _validation_defaults_from_mapping(
     validation: dict[str, Any],
     base_dir: Path,
 ) -> dict[str, Any]:
+    parsed = parse_validation_config(validation, base_dir=base_dir)
+    mol1 = _optional_mapping_value(validation, "mol1")
     protenix = _optional_mapping_value(validation, "protenix")
     msa = _optional_mapping_value(validation, "msa")
     defaults: dict[str, Any] = {}
 
-    _set_first_str(
-        defaults,
-        validation,
-        "validate_model",
-        ("validate_model", "model", "model_name"),
+    has_explicit_model = (
+        _first_present(validation, ("validate_model", "model", "model_name")) is not None
     )
+    is_legacy_protenix_only = (
+        not has_explicit_model
+        and "protenix" in validation
+        and bool(protenix)
+        and "mol1" not in validation
+        and "enabled" not in protenix
+        and "additional_models" not in validation
+    )
+    if has_explicit_model or is_legacy_protenix_only:
+        defaults["validate_model"] = parsed.model
+    if parsed.additional_validation_models:
+        defaults["additional_validation_models"] = parsed.additional_validation_models
+
     if "top_k" in validation or "validate_top_k" in validation:
         defaults["validate_top_k"] = _coerce_top_k(
             _first_present(validation, ("validate_top_k", "top_k")),
@@ -2819,6 +3538,51 @@ def _validation_defaults_from_mapping(
             "hotspot_contact_cutoff_angstrom",
         ),
     )
+
+    # Mol-1 settings live under validation.mol1 (with validation.msa fallbacks).
+    if mol1 or is_mol1_model(parsed.model):
+        if parsed.mol1.cf_af3_binary is not None:
+            defaults["cf_af3_bin"] = Path(parsed.mol1.cf_af3_binary)
+        if parsed.mol1.weights_dir is not None:
+            defaults["mol1_weights_dir"] = Path(parsed.mol1.weights_dir)
+        defaults["mol1_seeds"] = ",".join(str(seed) for seed in parsed.mol1.seeds)
+        defaults["mol1_samples"] = parsed.mol1.samples
+        defaults["mol1_recycles"] = parsed.mol1.recycles
+        defaults["mol1_steps"] = parsed.mol1.steps
+        defaults["mol1_no_fp8"] = parsed.mol1.no_fp8
+        defaults["no_pose_gate"] = not parsed.mol1.pose_gate_enabled
+        defaults["max_ib_rmsd"] = parsed.mol1.max_ib_rmsd
+        defaults["max_epitope_rmsd"] = parsed.mol1.max_epitope_rmsd
+        defaults["min_fnat"] = parsed.mol1.min_fnat
+        defaults["mol1_batch_size"] = parsed.mol1.batch_size
+        if parsed.mol1.memory_gb is not None:
+            defaults["mol1_memory_gb"] = parsed.mol1.memory_gb
+        defaults["mol1_timeout_seconds"] = int(parsed.mol1.timeout_seconds)
+        defaults["mol1_require_complete_samples"] = parsed.mol1.require_complete_samples
+        defaults["mol1_use_template"] = parsed.mol1.use_template
+        mol1_use_msa = (
+            parsed.mol1.use_msa
+            if parsed.mol1.use_msa is not None
+            else parsed.use_msa
+        )
+        if mol1_use_msa is not None:
+            defaults["mol1_use_msa"] = mol1_use_msa
+        mol1_server = parsed.mol1.msa_server_url or parsed.msa_server_url
+        if mol1_server is not None:
+            defaults["mol1_msa_server"] = mol1_server
+        mol1_target_dir = parsed.mol1.target_msa_dir or parsed.target_msa_dir
+        if mol1_target_dir is not None:
+            defaults["mol1_target_msa_dir"] = Path(mol1_target_dir)
+        mol1_target_csv = parsed.mol1.target_msa_map_csv or parsed.target_msa_map_csv
+        if mol1_target_csv is not None:
+            defaults["mol1_target_msa_map_csv"] = Path(mol1_target_csv)
+        mol1_cache_root = parsed.mol1.msa_cache_root or parsed.msa_cache_root
+        if mol1_cache_root is not None:
+            defaults["mol1_msa_cache_root"] = Path(mol1_cache_root)
+        if parsed.mol1.scratch_root is not None:
+            defaults["mol1_scratch_root"] = Path(parsed.mol1.scratch_root)
+        if parsed.mol1.keep_debug is not None:
+            defaults["mol1_keep_debug"] = parsed.mol1.keep_debug
 
     runtime = {**validation, **msa, **protenix}
     _set_first_int(
@@ -3134,58 +3898,223 @@ def _coerce_seeds(value: Any, field_name: str) -> str:
     return text
 
 
-def _protenix_runner_config_from_args(args: argparse.Namespace) -> ProtenixRunnerConfig:
-    target_msa_mode = _target_msa_mode_from_args(args)
-    use_msa = _effective_validation_use_msa(args, target_msa_mode=target_msa_mode)
-    return ProtenixRunnerConfig(
-        model_name=args.validate_model,
-        protenix_command=_protenix_command_from_args(args),
-        checkpoint_dir=args.protenix_checkpoint_dir,
-        protenix_root=args.protenix_root,
-        scratch_root=args.scratch_root,
-        keep_debug=args.keep_validation_debug,
-        seeds=_parse_protenix_seeds(args.seeds),
-        n_sample=args.n_sample,
-        n_step=args.n_step,
-        n_cycle=args.n_cycle,
-        use_msa=use_msa,
-        use_template=args.use_template,
-        target_msa_mode=target_msa_mode,
-        binder_msa_mode=args.binder_msa_mode,
-        target_msa_dir=args.target_msa_dir,
-        target_msa_map_csv=args.target_msa_map_csv,
-        msa_server_url=args.msa_server,
-        msa_cache_root=args.msa_cache_root,
-        msa_pairing_strategy=args.msa_pairing_strategy,
-        timeout_seconds=args.timeout_seconds,
-        heartbeat_interval_seconds=args.heartbeat_interval,
-        batch_size=args.validation_batch_size,
-        max_tasks=args.max_tasks,
-        min_validation_iptm=args.min_validation_iptm,
-        min_validation_ipsae=args.min_validation_ipsae,
-        ipsae_script_path=args.ipsae_script,
-        ipsae_python=args.ipsae_python,
-        ipsae_pae_cutoff=args.ipsae_pae_cutoff,
-        ipsae_dist_cutoff=args.ipsae_dist_cutoff,
-        validation_hotspot_cutoff_angstrom=(
-            args.validation_hotspot_cutoff_angstrom
-        ),
-        token_limit=args.token_limit,
+def _mol1_common_options(args: argparse.Namespace) -> dict[str, Any]:
+    def _opt(name: str, default: Any) -> Any:
+        val = getattr(args, name, None)
+        return default if val is None else val
+
+    seeds_raw = (
+        args.seeds
+        if getattr(args, "_explicit_cli_seeds", False) and getattr(args, "seeds", None)
+        else getattr(args, "mol1_seeds", None)
+        or getattr(args, "seeds", None)
+        or ",".join(str(s) for s in DEFAULT_MOL1_SEEDS)
     )
+    use_template_str = (
+        args.use_template
+        if getattr(args, "_explicit_cli_use_template", False) and getattr(args, "use_template", None)
+        else getattr(args, "mol1_use_template", None) or getattr(args, "use_template", None) or "auto"
+    )
+    if getattr(args, "_explicit_cli_use_msa", False):
+        explicit_use_msa = getattr(args, "use_msa", None)
+    else:
+        explicit_use_msa = getattr(args, "mol1_use_msa", None)
+        if explicit_use_msa is None:
+            explicit_use_msa = getattr(args, "use_msa", None)
+    return {
+        "seeds": _parse_protenix_seeds(seeds_raw),
+        "use_template_str": use_template_str,
+        "explicit_use_msa": explicit_use_msa,
+        "cf_af3_binary": getattr(args, "cf_af3_bin", None),
+        "weights_dir": getattr(args, "mol1_weights_dir", None),
+        "target_msa_dir": getattr(args, "mol1_target_msa_dir", None) or getattr(args, "target_msa_dir", None),
+        "target_msa_map_csv": getattr(args, "mol1_target_msa_map_csv", None)
+        or getattr(args, "target_msa_map_csv", None),
+        "msa_cache_root": getattr(args, "mol1_msa_cache_root", None) or getattr(args, "msa_cache_root", None),
+        "msa_server_raw": getattr(args, "mol1_msa_server", None) or getattr(args, "msa_server", None),
+        "samples": int(_opt("mol1_samples", DEFAULT_MOL1_SAMPLES)),
+        "recycles": int(_opt("mol1_recycles", DEFAULT_MOL1_RECYCLES)),
+        "steps": int(_opt("mol1_steps", DEFAULT_MOL1_STEPS)),
+        "no_fp8": bool(getattr(args, "mol1_no_fp8", False)),
+        "pose_gate_enabled": not bool(getattr(args, "no_pose_gate", False)),
+        "max_ib_rmsd": float(_opt("max_ib_rmsd", DEFAULT_MAX_IB_RMSD)),
+        "max_epitope_rmsd": float(_opt("max_epitope_rmsd", DEFAULT_MAX_EPITOPE_RMSD)),
+        "min_fnat": float(_opt("min_fnat", DEFAULT_MIN_FNAT)),
+        "batch_size": int(_opt("mol1_batch_size", DEFAULT_MOL1_BATCH_SIZE)),
+        "memory_gb": getattr(args, "mol1_memory_gb", None),
+        "require_complete_samples": bool(getattr(args, "mol1_require_complete_samples", True)),
+    }
 
 
-def _validation_plan_config_from_args(args: argparse.Namespace) -> ValidationPlanConfig:
+def _mol1_runner_config_from_args(
+    args: argparse.Namespace,
+    *,
+    model_name: str | None = None,
+    validation_config_hash: str | None = None,
+) -> Mol1RunnerConfig:
+    opt = _mol1_common_options(args)
+    use_msa = (
+        bool(opt["explicit_use_msa"])
+        if opt["explicit_use_msa"] is not None
+        else bool(
+            opt["target_msa_dir"] is not None
+            or opt["target_msa_map_csv"] is not None
+            or opt["msa_server_raw"] is not None
+        )
+    )
+    kwargs: dict[str, Any] = {
+        "model_name": model_name or getattr(args, "validate_model", None) or MOL1_VALIDATE_MODEL,
+        "cf_af3_binary": opt["cf_af3_binary"],
+        "weights_dir": opt["weights_dir"],
+        "scratch_root": getattr(args, "mol1_scratch_root", None) or getattr(args, "scratch_root", None),
+        "keep_debug": bool(
+            getattr(args, "mol1_keep_debug", False) or getattr(args, "keep_validation_debug", False)
+        ),
+        "seeds": opt["seeds"],
+        "samples": opt["samples"],
+        "recycles": opt["recycles"],
+        "steps": opt["steps"],
+        "no_fp8": opt["no_fp8"],
+        "use_msa": use_msa,
+        "msa_server_url": opt["msa_server_raw"] or "https://api.colabfold.com",
+        "target_msa_dir": opt["target_msa_dir"],
+        "target_msa_map_csv": opt["target_msa_map_csv"],
+        "msa_cache_root": opt["msa_cache_root"],
+        "use_template": str(opt["use_template_str"]).strip().lower() != "false",
+        "pose_gate_enabled": opt["pose_gate_enabled"],
+        "max_ib_rmsd": opt["max_ib_rmsd"],
+        "max_epitope_rmsd": opt["max_epitope_rmsd"],
+        "min_fnat": opt["min_fnat"],
+        "min_validation_iptm": getattr(args, "min_validation_iptm", None),
+        "min_validation_ipsae": getattr(args, "min_validation_ipsae", None),
+        "ipsae_pae_cutoff": float(
+            getattr(args, "ipsae_pae_cutoff", None)
+            if getattr(args, "ipsae_pae_cutoff", None) is not None
+            else 15.0
+        ),
+        "validation_hotspot_cutoff_angstrom": getattr(args, "validation_hotspot_cutoff_angstrom", None),
+        "require_complete_samples": opt["require_complete_samples"],
+        "memory_gb": opt["memory_gb"],
+        "batch_size": opt["batch_size"],
+        "max_tasks": getattr(args, "max_tasks", None),
+        "timeout_seconds": int(
+            getattr(args, "mol1_timeout_seconds", None)
+            if getattr(args, "mol1_timeout_seconds", None) is not None
+            else DEFAULT_MOL1_TIMEOUT_SECONDS
+        ),
+        "heartbeat_interval_seconds": float(
+            getattr(args, "heartbeat_interval", None)
+            if getattr(args, "heartbeat_interval", None) is not None
+            else 30.0
+        ),
+    }
+    if validation_config_hash is not None and _supports_validation_config_hash(Mol1RunnerConfig):
+        kwargs["validation_config_hash"] = validation_config_hash
+    return Mol1RunnerConfig(**kwargs)
+
+
+def _protenix_runner_config_from_args(
+    args: argparse.Namespace,
+    *,
+    model_name: str | None = None,
+    validation_config_hash: str | None = None,
+) -> ProtenixRunnerConfig:
+    effective_model = model_name or args.validate_model
+    if not is_protenix_model(effective_model):
+        effective_model = PROTENIX_VALIDATE_MODEL
     target_msa_mode = _target_msa_mode_from_args(args)
     use_msa = _effective_validation_use_msa(args, target_msa_mode=target_msa_mode)
-    protenix_command = _protenix_command_from_args(args)
-    return ValidationPlanConfig(
-        model_name=args.validate_model,
+    kwargs: dict[str, Any] = {
+        "model_name": effective_model,
+        "protenix_command": _protenix_command_from_args(args),
+        "checkpoint_dir": args.protenix_checkpoint_dir,
+        "protenix_root": args.protenix_root,
+        "scratch_root": args.scratch_root,
+        "keep_debug": args.keep_validation_debug,
+        "seeds": _parse_protenix_seeds(args.seeds),
+        "n_sample": args.n_sample,
+        "n_step": args.n_step,
+        "n_cycle": args.n_cycle,
+        "use_msa": use_msa,
+        "use_template": args.use_template,
+        "target_msa_mode": target_msa_mode,
+        "binder_msa_mode": args.binder_msa_mode,
+        "target_msa_dir": args.target_msa_dir,
+        "target_msa_map_csv": args.target_msa_map_csv,
+        "msa_server_url": args.msa_server,
+        "msa_cache_root": args.msa_cache_root,
+        "msa_pairing_strategy": args.msa_pairing_strategy,
+        "timeout_seconds": args.timeout_seconds,
+        "heartbeat_interval_seconds": args.heartbeat_interval,
+        "batch_size": args.validation_batch_size,
+        "max_tasks": args.max_tasks,
+        "min_validation_iptm": args.min_validation_iptm,
+        "min_validation_ipsae": args.min_validation_ipsae,
+        "ipsae_script_path": args.ipsae_script,
+        "ipsae_python": args.ipsae_python,
+        "ipsae_pae_cutoff": args.ipsae_pae_cutoff,
+        "ipsae_dist_cutoff": args.ipsae_dist_cutoff,
+        "validation_hotspot_cutoff_angstrom": args.validation_hotspot_cutoff_angstrom,
+        "token_limit": args.token_limit,
+    }
+    if validation_config_hash is not None and _supports_validation_config_hash(ProtenixRunnerConfig):
+        kwargs["validation_config_hash"] = validation_config_hash
+    return ProtenixRunnerConfig(**kwargs)
+
+
+def _validation_plan_config_from_args(
+    args: argparse.Namespace,
+    *,
+    model_name: str | None = None,
+) -> ValidationPlanConfig:
+    effective_model = model_name or args.validate_model
+    target_msa_mode = _target_msa_mode_from_args(args)
+    shared = dict(
+        model_name=effective_model,
         top_k=args.validate_top_k,
         min_esm_iptm=args.min_esm_iptm,
         min_validation_iptm=args.min_validation_iptm,
         min_validation_ipsae=args.min_validation_ipsae,
         require_hotspot_contact=args.require_hotspot_contact,
         validation_hotspot_cutoff_angstrom=args.validation_hotspot_cutoff_angstrom,
+        target_msa_mode=target_msa_mode,
+        binder_msa_mode=args.binder_msa_mode,
+        ipsae_pae_cutoff=args.ipsae_pae_cutoff,
+        ipsae_dist_cutoff=args.ipsae_dist_cutoff,
+        max_attempts=args.max_attempts,
+    )
+    if is_mol1_model(effective_model):
+        opt = _mol1_common_options(args)
+        return ValidationPlanConfig(
+            **shared,
+            seeds=opt["seeds"],
+            use_msa=(
+                bool(opt["explicit_use_msa"])
+                if opt["explicit_use_msa"] is not None
+                else (target_msa_mode != "none")
+            ),
+            use_template=opt["use_template_str"],
+            target_msa_dir=opt["target_msa_dir"],
+            target_msa_map_csv=opt["target_msa_map_csv"],
+            msa_server_url=opt["msa_server_raw"],
+            msa_cache_root=opt["msa_cache_root"],
+            cf_af3_binary=opt["cf_af3_binary"],
+            mol1_weights_dir=opt["weights_dir"],
+            mol1_samples=opt["samples"],
+            mol1_recycles=opt["recycles"],
+            mol1_steps=opt["steps"],
+            mol1_no_fp8=opt["no_fp8"],
+            pose_gate_enabled=opt["pose_gate_enabled"],
+            max_ib_rmsd=opt["max_ib_rmsd"],
+            max_epitope_rmsd=opt["max_epitope_rmsd"],
+            min_fnat=opt["min_fnat"],
+            mol1_batch_size=opt["batch_size"],
+            mol1_memory_gb=opt["memory_gb"],
+            require_complete_samples=opt["require_complete_samples"],
+        )
+    protenix_command = _protenix_command_from_args(args)
+    return ValidationPlanConfig(
+        **shared,
         protenix_command=protenix_command,
         protenix_python=None if protenix_command is not None else args.protenix_python,
         protenix_root=args.protenix_root,
@@ -3195,10 +4124,8 @@ def _validation_plan_config_from_args(args: argparse.Namespace) -> ValidationPla
         n_step=args.n_step,
         n_cycle=args.n_cycle,
         token_limit=args.token_limit,
-        use_msa=use_msa,
+        use_msa=_effective_validation_use_msa(args, target_msa_mode=target_msa_mode),
         use_template=args.use_template,
-        target_msa_mode=target_msa_mode,
-        binder_msa_mode=args.binder_msa_mode,
         target_msa_dir=args.target_msa_dir,
         target_msa_map_csv=args.target_msa_map_csv,
         msa_server_url=args.msa_server,
@@ -3206,92 +4133,98 @@ def _validation_plan_config_from_args(args: argparse.Namespace) -> ValidationPla
         msa_pairing_strategy=args.msa_pairing_strategy,
         ipsae_script_path=args.ipsae_script,
         ipsae_python=args.ipsae_python,
-        ipsae_pae_cutoff=args.ipsae_pae_cutoff,
-        ipsae_dist_cutoff=args.ipsae_dist_cutoff,
-        max_attempts=args.max_attempts,
     )
 
 
 def _validation_worker_args(args: argparse.Namespace) -> list[str]:
-    _protenix_command_from_args(args)
-    _parse_protenix_seeds(args.seeds)
-    _target_msa_mode_from_args(args)
+    models = _resolved_validation_models_from_args(args)
+    is_dual = any(is_mol1_model(m) for m in models) and any(is_protenix_model(m) for m in models)
+    defaults_applied = bool(getattr(args, "_validation_defaults_applied", False))
+    explicit_cli = getattr(args, "_explicit_cli_names", frozenset())
+    eff = (
+        _resolve_validation_args_for_model(args, model_name=models[0], mode="run")
+        if len(models) == 1
+        else args
+    )
+    _protenix_command_from_args(eff)
+    _parse_protenix_seeds(eff.seeds)
+    target_msa_mode = _target_msa_mode_from_args(eff)
 
-    worker_args = [
-        "--validate-model",
-        args.validate_model,
-        "--validation-batch-size",
-        str(args.validation_batch_size),
-        "--seeds",
-        args.seeds,
-        "--n-sample",
-        str(args.n_sample),
-        "--n-step",
-        str(args.n_step),
-        "--n-cycle",
-        str(args.n_cycle),
-        "--timeout-seconds",
-        str(args.timeout_seconds),
+    def _fwd_shared(name: str) -> bool:
+        return (not is_dual or not defaults_applied) or (name in explicit_cli)
+
+    out = [
+        "--validate-model", eff.validate_model,
+        "--validation-batch-size", str(eff.validation_batch_size),
     ]
-    if args.min_validation_iptm is not None:
-        worker_args.extend(["--min-validation-iptm", str(args.min_validation_iptm)])
-    if args.min_validation_ipsae is not None:
-        worker_args.extend(["--min-validation-ipsae", str(args.min_validation_ipsae)])
-    if args.ipsae_script is not None:
-        worker_args.extend(["--ipsae-script", str(args.ipsae_script)])
-    if args.ipsae_python is not None:
-        worker_args.extend(["--ipsae-python", str(args.ipsae_python)])
-    if args.ipsae_pae_cutoff != 15.0:
-        worker_args.extend(["--ipsae-pae-cutoff", str(args.ipsae_pae_cutoff)])
-    if args.ipsae_dist_cutoff != 15.0:
-        worker_args.extend(["--ipsae-dist-cutoff", str(args.ipsae_dist_cutoff)])
-    if args.validation_hotspot_cutoff_angstrom is not None:
-        worker_args.extend(
-            [
-                "--validation-hotspot-cutoff-angstrom",
-                str(args.validation_hotspot_cutoff_angstrom),
-            ]
-        )
-    if args.protenix_command is not None:
-        worker_args.extend(["--protenix-command", args.protenix_command])
-    if args.protenix_python is not None:
-        worker_args.extend(["--protenix-python", str(args.protenix_python)])
-    if args.protenix_root is not None:
-        worker_args.extend(["--protenix-root", str(args.protenix_root)])
-    if args.protenix_checkpoint_dir is not None:
-        worker_args.extend(
-            ["--protenix-checkpoint-dir", str(args.protenix_checkpoint_dir)]
-        )
-    if args.scratch_root is not None:
-        worker_args.extend(["--scratch-root", str(args.scratch_root)])
-    if args.keep_validation_debug:
-        worker_args.append("--keep-validation-debug")
-    if args.no_validation_preflight:
-        worker_args.append("--no-validation-preflight")
-    if _effective_validation_use_msa(
-        args,
-        target_msa_mode=_target_msa_mode_from_args(args),
+    if _fwd_shared("seeds"):
+        out.extend(["--seeds", eff.seeds])
+    out.extend([
+        "--n-sample", str(eff.n_sample),
+        "--n-step", str(eff.n_step),
+        "--n-cycle", str(eff.n_cycle),
+        "--timeout-seconds", str(eff.timeout_seconds),
+    ])
+    for attr, flag in (
+        ("protenix", "--protenix"),
+        ("mol1_no_fp8", "--mol1-no-fp8"),
+        ("no_pose_gate", "--no-pose-gate"),
+        ("keep_validation_debug", "--keep-validation-debug"),
+        ("no_validation_preflight", "--no-validation-preflight"),
     ):
-        worker_args.append("--use-msa")
-    if args.use_template != "auto":
-        worker_args.extend(["--use-template", args.use_template])
-    if args.target_msa_mode is not None:
-        worker_args.extend(["--target-msa-mode", args.target_msa_mode])
-    if args.binder_msa_mode != "auto":
-        worker_args.extend(["--binder-msa-mode", args.binder_msa_mode])
-    if args.msa_server is not None:
-        worker_args.extend(["--msa-server", args.msa_server])
-    if args.target_msa_dir is not None:
-        worker_args.extend(["--target-msa-dir", str(args.target_msa_dir)])
-    if args.target_msa_map_csv is not None:
-        worker_args.extend(["--target-msa-map-csv", str(args.target_msa_map_csv)])
-    if args.msa_cache_root is not None:
-        worker_args.extend(["--msa-cache-root", str(args.msa_cache_root)])
-    if args.msa_pairing_strategy != "greedy":
-        worker_args.extend(["--msa-pairing-strategy", args.msa_pairing_strategy])
-    if args.token_limit is not None:
-        worker_args.extend(["--token-limit", str(args.token_limit)])
-    return worker_args
+        if getattr(eff, attr, False):
+            out.append(flag)
+    for attr, flag in (
+        ("cf_af3_bin", "--cf-af3-bin"),
+        ("mol1_weights_dir", "--mol1-weights-dir"),
+        ("mol1_samples", "--mol1-samples"),
+        ("mol1_recycles", "--mol1-recycles"),
+        ("mol1_steps", "--mol1-steps"),
+        ("max_ib_rmsd", "--max-ib-rmsd"),
+        ("max_epitope_rmsd", "--max-epitope-rmsd"),
+        ("min_fnat", "--min-fnat"),
+        ("mol1_batch_size", "--mol1-batch-size"),
+        ("mol1_memory_gb", "--mol1-memory-gb"),
+        ("mol1_timeout_seconds", "--mol1-timeout-seconds"),
+        ("min_validation_iptm", "--min-validation-iptm"),
+        ("min_validation_ipsae", "--min-validation-ipsae"),
+        ("ipsae_script", "--ipsae-script"),
+        ("ipsae_python", "--ipsae-python"),
+        ("validation_hotspot_cutoff_angstrom", "--validation-hotspot-cutoff-angstrom"),
+        ("protenix_command", "--protenix-command"),
+        ("protenix_python", "--protenix-python"),
+        ("protenix_root", "--protenix-root"),
+        ("protenix_checkpoint_dir", "--protenix-checkpoint-dir"),
+        ("scratch_root", "--scratch-root"),
+        ("token_limit", "--token-limit"),
+    ):
+        val = getattr(eff, attr, None)
+        if val is not None:
+            out.extend([flag, str(val)])
+    for attr, flag, default in (
+        ("ipsae_pae_cutoff", "--ipsae-pae-cutoff", 15.0),
+        ("ipsae_dist_cutoff", "--ipsae-dist-cutoff", 15.0),
+        ("binder_msa_mode", "--binder-msa-mode", "auto"),
+        ("msa_pairing_strategy", "--msa-pairing-strategy", "greedy"),
+    ):
+        val = getattr(eff, attr)
+        if val != default:
+            out.extend([flag, str(val)])
+    if _fwd_shared("use_msa") and _effective_validation_use_msa(eff, target_msa_mode=target_msa_mode):
+        out.append("--use-msa")
+    if _fwd_shared("use_template") and eff.use_template != "auto":
+        out.extend(["--use-template", eff.use_template])
+    for attr, flag in (
+        ("target_msa_mode", "--target-msa-mode"),
+        ("msa_server", "--msa-server"),
+        ("target_msa_dir", "--target-msa-dir"),
+        ("target_msa_map_csv", "--target-msa-map-csv"),
+        ("msa_cache_root", "--msa-cache-root"),
+    ):
+        val = getattr(eff, attr, None)
+        if _fwd_shared(attr) and val is not None:
+            out.extend([flag, str(val)])
+    return out
 
 
 def _with_effective_validation_batch_size(
@@ -3486,6 +4419,16 @@ def _parse_protenix_seeds(value: str) -> tuple[int, ...]:
 def _model_help() -> str:
     aliases = ", ".join(sorted(ESMFOLD2_MODEL_ALIASES))
     return f"model alias or full ESMFold2 model name; aliases: {aliases}"
+
+
+def _parse_positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
 
 
 def _parse_validate_top_k(value: str) -> int | None:

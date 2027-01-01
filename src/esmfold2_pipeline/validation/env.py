@@ -9,6 +9,9 @@ import subprocess
 import sys
 from typing import Any, Sequence
 
+from esmfold2_pipeline.validation.mol1 import Mol1EnvCheck, check_mol1_environment
+from esmfold2_pipeline.validation.planning import DEFAULT_VALIDATE_MODEL, is_mol1_model
+
 
 @dataclass(frozen=True)
 class ProtenixEnvCheck:
@@ -83,6 +86,15 @@ def check_protenix_environment(
         errors.extend(str(error) for error in import_check.get("errors", []))
 
     return ProtenixEnvCheck(ok=not errors, checks=checks, errors=errors)
+
+
+def check_validation_environment(
+    model_name: str = DEFAULT_VALIDATE_MODEL,
+    **kwargs: Any,
+) -> Mol1EnvCheck | ProtenixEnvCheck:
+    if is_mol1_model(model_name):
+        return check_mol1_environment(**kwargs)
+    return check_protenix_environment(**kwargs)
 
 
 def _protenix_check_command(

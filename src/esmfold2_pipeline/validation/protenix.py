@@ -22,7 +22,12 @@ from esmfold2_pipeline.artifact_layout import (
     validator_structure_status_dir,
 )
 from esmfold2_pipeline.artifacts import write_bytes_atomic, write_json_atomic
-from esmfold2_pipeline.db import CampaignStore, ValidationClaim, initialize_database
+from esmfold2_pipeline.db import (
+    CampaignStore,
+    ValidationClaim,
+    ValidationLeaseLostError,
+    initialize_database,
+)
 from esmfold2_pipeline.frameworks import (
     get_scfv_framework_template_cif,
     get_vhh_framework_template_cif,
@@ -61,6 +66,7 @@ PROTENIX_TEMPLATE_MODES = frozenset({"auto", "true", "false"})
 @dataclass(frozen=True)
 class ProtenixRunnerConfig:
     model_name: str = "protenix-v2"
+    validation_config_hash: str | None = None
     protenix_command: tuple[str, ...] | None = None
     checkpoint_dir: Path | None = None
     protenix_root: Path | None = None
@@ -100,6 +106,11 @@ class ProtenixRunnerConfig:
     def __post_init__(self) -> None:
         if not self.model_name:
             raise ValueError("model_name must be non-empty")
+        if (
+            self.validation_config_hash is not None
+            and not self.validation_config_hash.strip()
+        ):
+            raise ValueError("validation_config_hash must be non-empty when provided")
         if self.protenix_command is not None and not self.protenix_command:
             raise ValueError("protenix_command cannot be empty")
         if not self.seeds:
@@ -264,13 +275,25 @@ def run_local_protenix_validation(
         validation_id: str,
         attempt_id: int,
         error_message: str,
+        expected_attempt_count: int | None = None,
     ) -> None:
         nonlocal failed, retryable_failed_attempts, attempts_processed
-        next_status = store.fail_validation_task(
-            validation_id=validation_id,
-            attempt_id=attempt_id,
-            error_message=error_message,
-        )
+        try:
+            next_status = store.fail_validation_task(
+                validation_id=validation_id,
+                attempt_id=attempt_id,
+                error_message=error_message,
+                worker_id=worker_id,
+                expected_attempt_count=expected_attempt_count,
+            )
+        except ValidationLeaseLostError as exc:
+            print(
+                f"[protenix] skipping stale task failure update for {validation_id}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            attempts_processed += 1
+            return
         attempts_processed += 1
         if next_status == "failed":
             failed += 1
@@ -278,13 +301,29 @@ def run_local_protenix_validation(
             retryable_failed_attempts += 1
 
     try:
-        has_pending_tasks = conn.execute(
-            """
-            SELECT 1 FROM validation_tasks
-            WHERE status = 'pending' AND attempt_count < max_attempts
-            LIMIT 1
-            """
-        ).fetchone()
+        if config.validation_config_hash is not None:
+            has_pending_tasks = conn.execute(
+                """
+                SELECT 1 FROM validation_tasks
+                WHERE status = 'pending'
+                  AND model_name = ?
+                  AND validation_config_hash = ?
+                  AND attempt_count < max_attempts
+                LIMIT 1
+                """,
+                (config.model_name, config.validation_config_hash),
+            ).fetchone()
+        else:
+            has_pending_tasks = conn.execute(
+                """
+                SELECT 1 FROM validation_tasks
+                WHERE status = 'pending'
+                  AND model_name = ?
+                  AND attempt_count < max_attempts
+                LIMIT 1
+                """,
+                (config.model_name,),
+            ).fetchone()
         if has_pending_tasks is not None:
             # Resolve prepared target metadata before claiming any task. A malformed
             # chain summary is a campaign preflight error, not a retryable model error.
@@ -306,6 +345,8 @@ def run_local_protenix_validation(
                 hostname=socket.gethostname(),
                 pid=os.getpid(),
                 gpu_id=gpu_id,
+                model_name=config.model_name,
+                validation_config_hash=config.validation_config_hash,
             )
             if not claims:
                 break
@@ -317,6 +358,7 @@ def run_local_protenix_validation(
                     claims=claims,
                     target_sequences=target_sequences,
                     target_labels=target_labels,
+                    expected_model_name=config.model_name,
                 )
             except Exception as exc:
                 for claim in claims:
@@ -324,19 +366,40 @@ def run_local_protenix_validation(
                         validation_id=claim.validation_id,
                         attempt_id=claim.attempt_id,
                         error_message=str(exc),
+                        expected_attempt_count=claim.attempt_count,
                     )
                 continue
 
             runnable: list[tuple[ValidationClaim, ProtenixTaskInput]] = []
             for claim, task in zip(claims, tasks):
+                if claim.model_name != config.model_name or task.model_name != config.model_name:
+                    record_failed_attempt(
+                        validation_id=claim.validation_id,
+                        attempt_id=claim.attempt_id,
+                        error_message=(
+                            f"refusing to execute task {task.validation_id} for model "
+                            f"{task.model_name!r} in {config.model_name!r} worker"
+                        ),
+                        expected_attempt_count=claim.attempt_count,
+                    )
+                    continue
                 skip_reason = _skip_reason(task, config=config)
                 if skip_reason is not None:
-                    store.skip_validation_task(
-                        validation_id=claim.validation_id,
-                        error_message=skip_reason,
-                        attempt_id=claim.attempt_id,
-                    )
-                    skipped += 1
+                    try:
+                        store.skip_validation_task(
+                            validation_id=claim.validation_id,
+                            error_message=skip_reason,
+                            attempt_id=claim.attempt_id,
+                            worker_id=worker_id,
+                            expected_attempt_count=claim.attempt_count,
+                        )
+                        skipped += 1
+                    except ValidationLeaseLostError as exc:
+                        print(
+                            f"[protenix] skipping stale task skip for {claim.validation_id}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     attempts_processed += 1
                 else:
                     runnable.append((claim, task))
@@ -413,6 +476,11 @@ def run_local_protenix_validation(
 
                 for claim, task in runnable:
                     try:
+                        if task.model_name != config.model_name:
+                            raise ValueError(
+                                f"refusing to publish task {task.validation_id} for model "
+                                f"{task.model_name!r} in {config.model_name!r} worker"
+                            )
                         structures = collect_protenix_structures(
                             output_dir=output_dir,
                             task=task,
@@ -425,16 +493,29 @@ def run_local_protenix_validation(
                             raise RuntimeError(
                                 f"no Protenix CIF/summary outputs found for {task.validation_id}"
                             )
+                        if not store.has_active_validation_lease(
+                            validation_id=claim.validation_id,
+                            worker_id=worker_id,
+                            expected_attempt_count=claim.attempt_count,
+                        ):
+                            raise ValidationLeaseLostError(
+                                f"lost validation lease for {claim.validation_id} before publishing "
+                                f"(worker_id={worker_id!r}, expected_attempt_count={claim.attempt_count!r})"
+                            )
                         best = _best_structure(structures)
                         best_path: str | None = None
+                        published_count = 0
                         for structure in structures:
                             relpath = _publish_structure(
                                 root=root,
                                 store=store,
                                 task=task,
                                 structure=structure,
+                                expected_model_name=config.model_name,
+                                worker_id=worker_id,
+                                expected_attempt_count=claim.attempt_count,
                             )
-                            recorded_structures += 1
+                            published_count += 1
                             if structure.structure_id == best.structure_id:
                                 best_path = relpath
                         if best_path is None:
@@ -451,14 +532,25 @@ def run_local_protenix_validation(
                                 "structure_count": len(structures),
                             },
                             runtime_seconds=runtime_seconds,
+                            worker_id=worker_id,
+                            expected_attempt_count=claim.attempt_count,
                         )
+                        recorded_structures += published_count
                         completed += 1
+                        attempts_processed += 1
+                    except ValidationLeaseLostError as exc:
+                        print(
+                            f"[protenix] skipping stale task publication for {claim.validation_id}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         attempts_processed += 1
                     except Exception as exc:
                         record_failed_attempt(
                             validation_id=claim.validation_id,
                             attempt_id=claim.attempt_id,
                             error_message=str(exc),
+                            expected_attempt_count=claim.attempt_count,
                         )
             except Exception as exc:
                 _write_validation_debug_metadata(
@@ -479,6 +571,7 @@ def run_local_protenix_validation(
                         validation_id=claim.validation_id,
                         attempt_id=claim.attempt_id,
                         error_message=str(exc),
+                        expected_attempt_count=claim.attempt_count,
                     )
             finally:
                 if not config.keep_debug:
@@ -869,11 +962,17 @@ def _fetch_task_inputs(
     claims: Sequence[ValidationClaim],
     target_sequences: tuple[str, ...] | None = None,
     target_labels: tuple[str, ...] | None = None,
+    expected_model_name: str | None = None,
 ) -> list[ProtenixTaskInput]:
     if target_sequences is None or target_labels is None:
         target_sequences, target_labels = _target_sequences(root, conn)
     tasks: list[ProtenixTaskInput] = []
     for claim in claims:
+        if expected_model_name is not None and claim.model_name != expected_model_name:
+            raise ValueError(
+                f"validation claim {claim.validation_id} model_name "
+                f"{claim.model_name!r} != {expected_model_name!r}"
+            )
         row = conn.execute(
             """
             SELECT
@@ -902,6 +1001,11 @@ def _fetch_task_inputs(
         ).fetchone()
         if row is None:
             raise LookupError(f"unknown validation task: {claim.validation_id}")
+        if expected_model_name is not None and row["model_name"] != expected_model_name:
+            raise ValueError(
+                f"validation task {claim.validation_id} model_name "
+                f"{row['model_name']!r} != {expected_model_name!r}"
+            )
         design_metrics = json.loads(row["design_metrics_json"] or "{}")
         tasks.append(
             ProtenixTaskInput(
@@ -1966,7 +2070,27 @@ def _publish_structure(
     store: CampaignStore,
     task: ProtenixTaskInput,
     structure: ProtenixStructureResult,
+    expected_model_name: str | None = None,
+    worker_id: str | None = None,
+    expected_attempt_count: int | None = None,
 ) -> str:
+    if expected_model_name is not None and task.model_name != expected_model_name:
+        raise ValueError(
+            f"refusing to publish task {task.validation_id} with model_name "
+            f"{task.model_name!r} != {expected_model_name!r}"
+        )
+    if (
+        worker_id is not None or expected_attempt_count is not None
+    ) and not store.has_active_validation_lease(
+        validation_id=task.validation_id,
+        worker_id=worker_id,
+        expected_attempt_count=expected_attempt_count,
+    ):
+        raise ValidationLeaseLostError(
+            f"lost validation lease for {task.validation_id} before publishing "
+            f"{structure.structure_id} (worker_id={worker_id!r}, "
+            f"expected_attempt_count={expected_attempt_count!r})"
+        )
     stem = _structure_stem(task, structure)
     pending_relpath = validator_structure_status_dir(
         task.model_name,
@@ -1990,6 +2114,22 @@ def _publish_structure(
         structure_path=pending_relpath.as_posix(),
         metrics=structure.metrics,
     )
+    if (
+        worker_id is not None or expected_attempt_count is not None
+    ) and not store.has_active_validation_lease(
+        validation_id=task.validation_id,
+        worker_id=worker_id,
+        expected_attempt_count=expected_attempt_count,
+    ):
+        try:
+            (root / pending_relpath).unlink()
+        except FileNotFoundError:
+            pass
+        raise ValidationLeaseLostError(
+            f"lost validation lease for {task.validation_id} before promoting "
+            f"{structure.structure_id} (worker_id={worker_id!r}, "
+            f"expected_attempt_count={expected_attempt_count!r})"
+        )
 
     write_bytes_atomic(root / final_relpath, data)
     store.record_validation_structure(

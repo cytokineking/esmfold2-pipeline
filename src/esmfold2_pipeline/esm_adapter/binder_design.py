@@ -4,10 +4,11 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import hashlib
 import logging
+import math
 import os
 from pathlib import Path
 import sys
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 import numpy as np
 
@@ -28,9 +29,14 @@ from esmfold2_pipeline.config import (
     DEFAULT_MOSAIC_FRAMEWORK_CONTACT_PENALTY_SCOPE,
     DEFAULT_MOSAIC_FRAMEWORK_CONTACT_PENALTY_WEIGHT,
     DEFAULT_MOSAIC_FRAMEWORK_CONTACT_PROBABILITY_THRESHOLD,
+    DEFAULT_TARGET_GEOMETRY_DRIFT_STIFFNESS_ANGSTROM,
+    DEFAULT_TARGET_GEOMETRY_DRIFT_TOLERANCE_ANGSTROM,
+    DEFAULT_TARGET_GEOMETRY_DRIFT_WEIGHT,
+    EARLY_EXIT_MODES,
     HOTSPOT_LOSS_MODES,
     MOSAIC_FRAMEWORK_CONTACT_PENALTY_SCOPES,
     TargetGeometryDriftConfig,
+    resolve_kernel_backend_name,
 )
 from esmfold2_pipeline.design import (
     BinderPromptPlan,
@@ -41,7 +47,15 @@ from esmfold2_pipeline.design import (
 from esmfold2_pipeline.design import losses as design_losses
 from esmfold2_pipeline.design import metrics as design_metrics
 from esmfold2_pipeline.design import plm as design_plm
+from esmfold2_pipeline.design.early_exit import (
+    CALIBRATED_IPTM_FLOOR,
+    DEFAULT_EARLY_EXIT_MODE,
+    EarlyExitContext,
+    EarlyExitEvaluator,
+)
+from esmfold2_pipeline.design.lineage import TrajectoryCandidateHarvester
 from esmfold2_pipeline.design.loop import run_gradient_design_loop
+from esmfold2_pipeline.design.telemetry import TrajectoryTelemetryWriter
 from esmfold2_pipeline.design.prompts import (
     antibody_cdr_report_names,
     cdr_prompt_from_indices,
@@ -54,8 +68,34 @@ from esmfold2_pipeline.design.prompts import (
     sample_scfv_template,
     scfv_cdr_prompt_from_indices,
 )
-from esmfold2_pipeline.esm_adapter.folding_runtime import load_esm_folding_runtime
+from esmfold2_pipeline.esm_adapter.afm_bridge import (
+    AfmActivationReport,
+    activate_esmfold2_acceleration,
+    collect_afm_dispatch_telemetry,
+)
+from esmfold2_pipeline.esm_adapter.encoder_cache import (
+    TargetBinderESMCEncoderCache,
+)
+from esmfold2_pipeline.esm_adapter.execution_plan import (
+    FoldOutputMode,
+    forward_experimental_model,
+    is_experimental_model_compatible,
+    resolve_fold_output_mode,
+)
+from esmfold2_pipeline.esm_adapter.feature_cache import (
+    StaticTargetFeatureCache,
+    TemplateBiasCache,
+    decode_argmax_sequences,
+    safe_max_atoms_for_inputs,
+)
+from esmfold2_pipeline.esm_adapter.folding_runtime import (
+    _ATOM_FEATURE_DIMS,
+    _resize_tensor,
+    load_esm_folding_runtime,
+)
 from esmfold2_pipeline.esm_adapter.imports import load_binder_design_module
+from esmfold2_pipeline.runtime.memory import total_cuda_vram_gib
+from esmfold2_pipeline.runtime.precision import resolve_precision_policy
 from esmfold2_pipeline.planning import binder_code
 from esmfold2_pipeline.structure import (
     PreparedTarget,
@@ -96,10 +136,14 @@ _ESMC_REVISION = "45b0fa5d7fb06faefbd5e3b89bdcef35d564e79a"
 _ESMC_BASE_ALLOWED_UNEXPECTED_KEY_PREFIXES = ("lm_head.",)
 
 
+_LOCAL_KERNEL_BACKEND_ENV = "ESMFOLD2_KERNEL_BACKEND"
+_LOCAL_EARLY_EXIT_MODE_ENV = "ESMFOLD2_EARLY_EXIT_MODE"
+_LOCAL_DESIGN_BATCH_SIZE_ENV = "ESMFOLD2_DESIGN_BATCH_SIZE"
+
+
 @dataclass(frozen=True)
 class _LocalModelLoadSpec:
     model_name: str
-    lm_dropout: float
     cache_esmc: bool
     device: str
 
@@ -111,6 +155,7 @@ class _LocalRuntimeCacheKey:
     cuda_visible_devices: str | None
     inversion_model: _LocalModelLoadSpec
     critic_model: _LocalModelLoadSpec
+    kernel_backend: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +191,11 @@ class ModelPreflightResult:
 class _LocalDesignExecution:
     design_run: DesignRunResult
     binder_design: Any
+    afm_telemetry: dict[str, Any] | None = None
+    precision_policy: dict[str, Any] | None = None
+    cache_stats: dict[str, Any] | None = None
+    early_exit_decision: dict[str, Any] | None = None
+    harvested_candidates: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -393,7 +443,16 @@ def _validate_design_spec(spec: DesignSpec) -> DesignSpec:
     )
 
 
-def _run_local_binder_design_artifact(spec: DesignSpec) -> DesignCandidateArtifact:
+def _run_local_binder_design_artifact(
+    spec: DesignSpec,
+    *,
+    kernel_backend: str | None = None,
+    early_exit_mode: str | None = None,
+    design_batch_size: int | None = None,
+    harvest_extra_candidates: int = 0,
+    min_esm_iptm: float | None = None,
+    telemetry_path: Path | None = None,
+) -> DesignCandidateArtifact:
     spec = _validate_design_spec(spec)
     _disable_hf_xet_if_requested(spec.disable_hf_xet)
     _restrict_cuda_if_requested(spec.gpu_id)
@@ -420,25 +479,47 @@ def _run_local_binder_design_artifact(spec: DesignSpec) -> DesignCandidateArtifa
         spec,
         target_geometry_drift=target_geometry_drift,
     )
+    opt_kwargs = {
+        k: v
+        for k, v in (
+            ("kernel_backend", kernel_backend),
+            ("early_exit_mode", early_exit_mode),
+            ("design_batch_size", design_batch_size),
+            ("harvest_extra_candidates", harvest_extra_candidates or None),
+            ("min_esm_iptm", min_esm_iptm),
+            ("telemetry_path", telemetry_path),
+        )
+        if v is not None
+    }
+    if opt_kwargs:
+        try:
+            import inspect
+
+            params = inspect.signature(_run_local_design).parameters
+            if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                opt_kwargs = {k: v for k, v in opt_kwargs.items() if k in params}
+        except (TypeError, ValueError):
+            pass
     local_execution = _run_local_design(
         spec,
         prompt_plan=prompt_plan,
         target_sequence_for_design=target_sequence_for_design,
         target_geometry_drift_indices=target_geometry_drift_indices,
+        **opt_kwargs,
     )
-    if isinstance(local_execution, _LocalDesignExecution):
-        design_run = local_execution.design_run
-        binder_design = local_execution.binder_design
-    else:
-        design_run = local_execution
-        binder_design = None
+    is_exec = isinstance(local_execution, _LocalDesignExecution)
     return _artifact_from_design_run(
         spec=spec,
-        binder_design=binder_design,
+        binder_design=local_execution.binder_design if is_exec else None,
         prompt_plan=prompt_plan,
         target_sequence_for_design=target_sequence_for_design,
         target_geometry_drift_indices=target_geometry_drift_indices,
-        design_run=design_run,
+        design_run=local_execution.design_run if is_exec else local_execution,
+        afm_telemetry=local_execution.afm_telemetry if is_exec else None,
+        precision_policy=local_execution.precision_policy if is_exec else None,
+        cache_stats=local_execution.cache_stats if is_exec else None,
+        early_exit_decision=local_execution.early_exit_decision if is_exec else None,
+        harvested_candidates=local_execution.harvested_candidates if is_exec else None,
     )
 
 
@@ -452,12 +533,103 @@ def _validate_mosaic_cdr_prompt(
         raise ValueError("mosaic_cdr contact mode requires resolved CDR indices")
 
 
+def _canonical_early_exit_modality(spec: DesignSpec) -> str:
+    norm = (spec.binder_scaffold or spec.binder_name or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return {"minibinder": "miniprotein", "mini_binder": "miniprotein", "sc_fv": "scfv"}.get(norm, norm or "unknown")
+
+
+def _float_diff(a: float, b: float) -> bool:
+    return not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def _has_custom_loss_overrides(spec: DesignSpec, *, modality: str, target_hotspots: tuple[int, ...]) -> bool:
+    default_mode = "mosaic_cdr" if modality in {"scfv", "vhh"} else "legacy"
+    mode = spec.binder_target_contact_mode or default_mode
+    if mode != default_mode:
+        return True
+    if mode == "mosaic_cdr":
+        if (
+            _float_diff(spec.mosaic_cdr_contact_weight, DEFAULT_MOSAIC_CDR_CONTACT_WEIGHT)
+            or _float_diff(spec.mosaic_cdr_contact_cutoff_angstrom, DEFAULT_MOSAIC_CDR_CONTACT_CUTOFF_ANGSTROM)
+            or spec.mosaic_cdr_num_target_contacts != DEFAULT_MOSAIC_CDR_NUM_TARGET_CONTACTS
+            or _float_diff(spec.mosaic_framework_contact_penalty_weight, DEFAULT_MOSAIC_FRAMEWORK_CONTACT_PENALTY_WEIGHT)
+        ):
+            return True
+        if spec.mosaic_framework_contact_penalty_weight > 0 and (
+            _float_diff(spec.mosaic_framework_contact_penalty_cutoff_angstrom, DEFAULT_MOSAIC_FRAMEWORK_CONTACT_PENALTY_CUTOFF_ANGSTROM)
+            or _float_diff(spec.mosaic_framework_contact_probability_threshold, DEFAULT_MOSAIC_FRAMEWORK_CONTACT_PROBABILITY_THRESHOLD)
+            or spec.mosaic_framework_contact_penalty_scope != DEFAULT_MOSAIC_FRAMEWORK_CONTACT_PENALTY_SCOPE
+        ):
+            return True
+    elif target_hotspots:
+        cutoff = spec.hotspot_distogram_contact_cutoff_angstrom if spec.hotspot_distogram_contact_cutoff_angstrom is not None else DEFAULT_HOTSPOT_DISTOGRAM_CONTACT_CUTOFF_ANGSTROM
+        if (
+            _float_diff(spec.hotspot_contact_weight, DEFAULT_HOTSPOT_CONTACT_WEIGHT)
+            or _float_diff(cutoff, DEFAULT_HOTSPOT_DISTOGRAM_CONTACT_CUTOFF_ANGSTROM)
+            or spec.hotspot_num_contacts != 1
+            or _float_diff(spec.hotspot_contact_probability_target, 0.6)
+            or (spec.hotspot_loss_mode or DEFAULT_HOTSPOT_LOSS_MODE) != DEFAULT_HOTSPOT_LOSS_MODE
+        ):
+            return True
+    drift = spec.target_geometry_drift or TargetGeometryDriftConfig()
+    return bool(
+        drift.enabled
+        and (
+            _float_diff(drift.weight, DEFAULT_TARGET_GEOMETRY_DRIFT_WEIGHT)
+            or _float_diff(drift.tolerance_angstrom, DEFAULT_TARGET_GEOMETRY_DRIFT_TOLERANCE_ANGSTROM)
+            or _float_diff(drift.stiffness_angstrom, DEFAULT_TARGET_GEOMETRY_DRIFT_STIFFNESS_ANGSTROM)
+            or bool(drift.regions)
+        )
+    )
+
+
+def _resolve_runtime_kernel_backend(kernel_backend: str | None) -> str | None:
+    if kernel_backend is not None and str(kernel_backend).strip():
+        return resolve_kernel_backend_name(str(kernel_backend).strip(), field_name="kernel_backend")
+    if (env_val := (os.environ.get(_LOCAL_KERNEL_BACKEND_ENV) or "").strip()):
+        return resolve_kernel_backend_name(env_val, field_name=_LOCAL_KERNEL_BACKEND_ENV)
+    return None
+
+
+def _resolve_runtime_early_exit_mode(early_exit_mode: str | None) -> str:
+    if early_exit_mode is not None and str(early_exit_mode).strip():
+        mode, src = str(early_exit_mode).strip().lower(), "early_exit_mode"
+    elif (env_val := (os.environ.get(_LOCAL_EARLY_EXIT_MODE_ENV) or "").strip()):
+        mode, src = env_val.lower(), _LOCAL_EARLY_EXIT_MODE_ENV
+    else:
+        return DEFAULT_EARLY_EXIT_MODE
+    if mode not in EARLY_EXIT_MODES:
+        raise ValueError(f"{src} must be one of: {', '.join(sorted(EARLY_EXIT_MODES))}; got {mode!r}")
+    return mode
+
+
+def _resolve_runtime_design_batch_size(design_batch_size: int | None) -> int:
+    raw = design_batch_size if design_batch_size is not None else (os.environ.get(_LOCAL_DESIGN_BATCH_SIZE_ENV) or "").strip()
+    if raw == "":
+        return 1
+    if isinstance(raw, bool):
+        raise ValueError("design_batch_size must be a positive integer")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"design_batch_size must be a positive integer; got {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"design_batch_size must be positive; got {val}")
+    return val
+
+
 def _run_local_design(
     spec: DesignSpec,
     *,
     prompt_plan: BinderPromptPlan,
     target_sequence_for_design: str | None,
     target_geometry_drift_indices: tuple[int, ...],
+    kernel_backend: str | None = None,
+    early_exit_mode: str | None = None,
+    design_batch_size: int | None = None,
+    harvest_extra_candidates: int = 0,
+    min_esm_iptm: float | None = None,
+    telemetry_path: Path | None = None,
 ) -> _LocalDesignExecution:
     conditioning_enabled = (
         spec.structure_target is not None and spec.conditioning_mode == "distogram"
@@ -470,10 +642,28 @@ def _run_local_design(
         raise NotImplementedError(
             "local design backend requires a local binder prompt sequence"
         )
+    if harvest_extra_candidates < 0:
+        raise ValueError("harvest_extra_candidates must be non-negative")
 
-    runtime = _get_or_load_local_design_runtime(spec)
+    eff_kernel_backend = _resolve_runtime_kernel_backend(kernel_backend)
+    runtime = _get_or_load_local_design_runtime(
+        spec,
+        kernel_backend=eff_kernel_backend,
+    )
     binder_design = runtime.binder_design
     runtime_models = runtime.runtime_models
+    raw_helpers = getattr(runtime_models, "helpers", None)
+    helpers = raw_helpers if isinstance(raw_helpers, dict) else {}
+    template_bias_cache = helpers.get("template_bias_cache")
+    if not isinstance(template_bias_cache, TemplateBiasCache):
+        template_bias_cache = TemplateBiasCache()
+    feature_cache = helpers.get("feature_cache")
+    if not isinstance(feature_cache, StaticTargetFeatureCache):
+        feature_cache = StaticTargetFeatureCache()
+    encoder_cache = helpers.get("encoder_cache")
+    if not isinstance(encoder_cache, TargetBinderESMCEncoderCache):
+        encoder_cache = TargetBinderESMCEncoderCache()
+
     target_sequence = target_sequence_for_design
     if target_sequence is None:
         if spec.target_name is None:
@@ -494,13 +684,101 @@ def _run_local_design(
             digest.update(spec.structure_target.source_path.read_bytes())
         checkpoint_fingerprint = digest.hexdigest()
 
+    eff_batch_size = _resolve_runtime_design_batch_size(design_batch_size)
+    eff_early_exit_mode = _resolve_runtime_early_exit_mode(early_exit_mode)
+    eff_telemetry_path = (
+        Path(telemetry_path)
+        if telemetry_path is not None
+        else (spec.campaign_dir / "logs" / "telemetry" / f"{spec.candidate_id}.jsonl")
+    )
+    telemetry_writer = TrajectoryTelemetryWriter(
+        eff_telemetry_path,
+        default_metadata={
+            "candidate_id": spec.candidate_id,
+            "shard_id": spec.shard_id,
+            "seed": spec.seed,
+        },
+    )
+    modality = _canonical_early_exit_modality(spec)
+    target_hotspots = (
+        _target_global_hotspot_indices(spec.structure_target)
+        if spec.structure_target is not None
+        else ()
+    )
+    drift_cfg = spec.target_geometry_drift or TargetGeometryDriftConfig()
+    eff_min_iptm_threshold = (
+        float(min_esm_iptm)
+        if min_esm_iptm is not None
+        else CALIBRATED_IPTM_FLOOR
+    )
+    early_exit_context = EarlyExitContext(
+        modality=modality,
+        binder_length=len(prompt_plan.binder_sequence),
+        steps=spec.steps,
+        hotspot_enabled=bool(target_hotspots and spec.hotspot_contact_weight > 0),
+        target_geometry_drift_enabled=bool(drift_cfg.enabled),
+        min_iptm_threshold=eff_min_iptm_threshold,
+        custom_loss_weights=_has_custom_loss_overrides(
+            spec,
+            modality=modality,
+            target_hotspots=target_hotspots,
+        ),
+        is_calibrated_modality=(modality in {"miniprotein", "scfv", "vhh"}),
+    )
+    early_exit_evaluator = EarlyExitEvaluator(
+        mode=eff_early_exit_mode,
+        context=early_exit_context,
+        telemetry_writer=telemetry_writer,
+    )
+    harvester = TrajectoryCandidateHarvester(
+        max_candidates_per_trajectory=1 + int(harvest_extra_candidates),
+        target_sequence=target_sequence,
+    )
+
+    def _observe_step(step, sequences, iptm, losses, metrics=None) -> None:
+        if not sequences:
+            return
+        seq_full = str(sequences[0])
+        seq_binder = seq_full.split("|")[-1]
+        step_iptm = iptm[0] if iptm is not None and len(iptm) > 0 else None
+        step_metrics = metrics or {}
+        total_loss = step_metrics.get("total_loss")
+        if total_loss is None and isinstance(losses, dict):
+            raw_total = losses.get("total_loss")
+            if raw_total is not None:
+                total_loss = _to_scalar(
+                    raw_total[0] if hasattr(raw_total, "__getitem__") else raw_total
+                )
+        harvester.observe(
+            step=step,
+            sequence=seq_binder,
+            complex_sequence=seq_full,
+            design_iptm=step_iptm,
+            distogram_iptm_proxy=step_metrics.get("distogram_iptm_proxy"),
+            total_loss=total_loss,
+        )
+
+    def _build_complex(inputs, output, *, batch_index: int = 0):
+        fn = binder_design.build_complex
+        try:
+            import inspect
+
+            params = inspect.signature(fn).parameters
+            if "batch_index" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return fn(inputs, output, batch_index=batch_index)
+        except (TypeError, ValueError):
+            pass
+        return fn(inputs, output)
+
     design_run = run_gradient_design_loop(
         target_sequence=target_sequence,
         binder_sequence=prompt_plan.binder_sequence,
         is_antibody=prompt_plan.is_antibody,
         seed=spec.seed,
         steps=spec.steps,
-        batch_size=1,
+        batch_size=eff_batch_size,
         inversion_models=runtime_models.inversion_models,
         critic_models=runtime_models.critic_models,
         esmc_model=runtime_models.esmc_model,
@@ -510,6 +788,9 @@ def _run_local_design(
             condition_distograms=conditioning_enabled,
             condition_assembly=spec.conditioning_assembly,
             conditioning_chain_pairs=spec.conditioning_chain_pairs,
+            template_bias_cache=template_bias_cache,
+            feature_cache=feature_cache,
+            encoder_cache=encoder_cache,
         ),
         compute_structure_losses=_local_structure_loss_callback(
             binder_design,
@@ -554,7 +835,7 @@ def _run_local_design(
             functional=binder_design.F,
             tokenizer_factory=binder_design.ESMCTokenizer,
         ),
-        build_complex=binder_design.build_complex,
+        build_complex=_build_complex,
         compute_distogram_iptm_proxy=(
             lambda distogram_logits, target_length, binder_sequence, is_antibody: (
                 design_metrics.compute_distogram_iptm_proxy(
@@ -575,10 +856,35 @@ def _run_local_design(
         device=_local_model_device(),
         checkpoint_path=checkpoint_path,
         checkpoint_fingerprint=checkpoint_fingerprint,
+        early_exit_evaluator=early_exit_evaluator,
+        telemetry_writer=telemetry_writer,
+        step_callback=_observe_step,
+        cdr_indices=prompt_plan.cdr_indices or None,
     )
+
+    early_exit_decision = None
+    if design_run.critic_results:
+        early_exit_decision = design_run.critic_results[0].get("early_exit_decision")
+    harvested = [cand.to_dict() for cand in harvester.harvest()]
+    afm_telemetry = dict(helpers.get("afm_report") or {})
+    if "backend" not in afm_telemetry:
+        afm_telemetry["backend"] = helpers.get("afm_backend", "stock")
+    if "active" not in afm_telemetry:
+        afm_telemetry["active"] = bool(helpers.get("afm_active", False))
+    afm_telemetry["dispatch_stats"] = collect_afm_dispatch_telemetry()
+    cache_stats = {
+        "template_bias": template_bias_cache.stats(),
+        "target_features": feature_cache.stats(),
+        "esmc_encoder": encoder_cache.stats(),
+    }
     return _LocalDesignExecution(
         design_run=design_run,
         binder_design=binder_design,
+        afm_telemetry=afm_telemetry,
+        precision_policy=helpers.get("precision_policy"),
+        cache_stats=cache_stats,
+        early_exit_decision=early_exit_decision,
+        harvested_candidates=harvested,
     )
 
 
@@ -721,6 +1027,9 @@ def _local_fold_complex_callback(
     condition_distograms: bool,
     condition_assembly: bool,
     conditioning_chain_pairs: tuple[tuple[str, str], ...] | None,
+    template_bias_cache: TemplateBiasCache | None = None,
+    feature_cache: StaticTargetFeatureCache | None = None,
+    encoder_cache: TargetBinderESMCEncoderCache | None = None,
 ):
     def fold_complex(
         model,
@@ -733,6 +1042,15 @@ def _local_fold_complex_callback(
         calculate_confidence: bool = False,
         seed: int | None = None,
     ) -> dict:
+        lm_dropout_override = (
+            _LOCAL_INVERSION_LM_DROPOUT
+            if num_loops == 1
+            else _LOCAL_CRITIC_LM_DROPOUT
+        )
+        output_mode = resolve_fold_output_mode(
+            calculate_confidence=calculate_confidence,
+            need_coordinates=(num_loops > 1 and calculate_confidence),
+        )
         if structure_target is None:
             return _fold_and_get_distogram_for_sequence_target(
                 binder_design,
@@ -744,6 +1062,10 @@ def _local_fold_complex_callback(
                 num_sampling_steps=num_sampling_steps,
                 calculate_confidence=calculate_confidence,
                 seed=seed,
+                feature_cache=feature_cache,
+                encoder_cache=encoder_cache,
+                lm_dropout_override=lm_dropout_override,
+                output_mode=output_mode,
             )
 
         expected_target_seq = _structure_target_sequence(structure_target)
@@ -765,6 +1087,11 @@ def _local_fold_complex_callback(
             num_sampling_steps=num_sampling_steps,
             calculate_confidence=calculate_confidence,
             seed=seed,
+            template_bias_cache=template_bias_cache,
+            feature_cache=feature_cache,
+            encoder_cache=encoder_cache,
+            lm_dropout_override=lm_dropout_override,
+            output_mode=output_mode,
         )
 
     return fold_complex
@@ -851,6 +1178,12 @@ def run_binder_design_artifact(
     target_geometry_drift: TargetGeometryDriftConfig | None = None,
     artifact_stem: str | None = None,
     disable_hf_xet: bool = True,
+    kernel_backend: str | None = None,
+    early_exit_mode: str | None = None,
+    design_batch_size: int | None = None,
+    harvest_extra_candidates: int = 0,
+    min_esm_iptm: float | None = None,
+    telemetry_path: Path | None = None,
 ) -> DesignCandidateArtifact:
     """Run the selected design backend and publish durable artifacts + scalars."""
 
@@ -971,7 +1304,15 @@ def run_binder_design_artifact(
     disable_hf_xet = spec.disable_hf_xet
     backend = _design_backend()
     if backend == "local":
-        return _run_local_binder_design_artifact(spec)
+        return _run_local_binder_design_artifact(
+            spec,
+            kernel_backend=kernel_backend,
+            early_exit_mode=early_exit_mode,
+            design_batch_size=design_batch_size,
+            harvest_extra_candidates=harvest_extra_candidates,
+            min_esm_iptm=min_esm_iptm,
+            telemetry_path=telemetry_path,
+        )
 
     if steps <= 0:
         raise ValueError("steps must be positive")
@@ -1177,6 +1518,11 @@ def _artifact_from_design_run(
     target_sequence_for_design: str | None,
     target_geometry_drift_indices: tuple[int, ...],
     design_run: DesignRunResult,
+    afm_telemetry: dict[str, Any] | None = None,
+    precision_policy: dict[str, Any] | None = None,
+    cache_stats: dict[str, Any] | None = None,
+    early_exit_decision: dict[str, Any] | None = None,
+    harvested_candidates: list[dict[str, Any]] | None = None,
 ) -> DesignCandidateArtifact:
     if not design_run.critic_results:
         raise RuntimeError("ESMFold2 design produced no critic results")
@@ -1209,8 +1555,17 @@ def _artifact_from_design_run(
         design_run.critic_results,
         spec.critic_name,
     )
+    batch_index = int(critic_result.get("batch_idx", 0) or 0)
+    confidence_fold = critic_result.get("confidence_fold")
+    if confidence_fold is None:
+        confidence_fold = critic_result.get("_confidence_fold")
+    confidence_batch_index = 0 if confidence_fold is not None else batch_index
+    if confidence_fold is None:
+        confidence_fold = design_run.last_confidence_fold
     fallback_sequence = (
-        design_run.best_sequences[0] if design_run.best_sequences else ""
+        design_run.best_sequences[batch_index]
+        if 0 <= batch_index < len(design_run.best_sequences)
+        else (design_run.best_sequences[0] if design_run.best_sequences else "")
     )
     complex_sequence = str(critic_result.get("designed_sequence") or fallback_sequence)
     designed_target_sequence, designed_sequence = _split_complex_sequence(
@@ -1221,25 +1576,36 @@ def _artifact_from_design_run(
         prompt_plan.cdr_indices,
         cdr_names=prompt_plan.cdr_report_names,
     )
-    structure_path = structure_relpath(spec.artifact_stem or spec.candidate_id)
+    early_exit_stopped = bool(critic_result.get("early_exit_stopped", False))
+    eff_early_exit_decision = (
+        early_exit_decision
+        if early_exit_decision is not None
+        else critic_result.get("early_exit_decision")
+    )
 
     root = Path(spec.campaign_dir)
     complex_obj = critic_result.get("complex")
     if complex_obj is None:
-        raise RuntimeError("critic result did not include a ProteinComplex")
-    pdb_text = complex_obj.to_pdb_string()
-    plddt_b_factors = _plddt_b_factors_from_capture(
-        design_run.last_confidence_fold,
-    )
-    if plddt_b_factors is not None:
-        pdb_text = _rewrite_pdb_b_factors(pdb_text, plddt_b_factors)
-    if spec.structure_target is not None:
-        pdb_text = _rewrite_pdb_chain_ids_for_structure_target(
-            pdb_text,
-            spec.structure_target,
+        if not early_exit_stopped:
+            raise RuntimeError("critic result did not include a ProteinComplex")
+        structure_path_str = ""
+    else:
+        structure_path = structure_relpath(spec.artifact_stem or spec.candidate_id)
+        pdb_text = complex_obj.to_pdb_string()
+        plddt_b_factors = _plddt_b_factors_from_capture(
+            confidence_fold,
+            batch_index=confidence_batch_index,
         )
-    _progress(f"writing structure artifact {structure_path}")
-    write_text_atomic(root / structure_path, pdb_text)
+        if plddt_b_factors is not None:
+            pdb_text = _rewrite_pdb_b_factors(pdb_text, plddt_b_factors)
+        if spec.structure_target is not None:
+            pdb_text = _rewrite_pdb_chain_ids_for_structure_target(
+                pdb_text,
+                spec.structure_target,
+            )
+        _progress(f"writing structure artifact {structure_path}")
+        write_text_atomic(root / structure_path, pdb_text)
+        structure_path_str = structure_path.as_posix()
 
     design_metrics = {
         "target_name": spec.target_name,
@@ -1277,7 +1643,19 @@ def _artifact_from_design_run(
         "steps": spec.steps,
         "final_loss": _to_scalar(critic_result.get("final_loss")),
         "complex_sequence": complex_sequence,
+        "early_exit_stopped": early_exit_stopped,
+        "early_exit_decision": eff_early_exit_decision,
     }
+    if afm_telemetry is not None:
+        design_metrics["afm_backend"] = afm_telemetry.get("backend", "stock")
+        design_metrics["afm_active"] = bool(afm_telemetry.get("active", False))
+        design_metrics["afm_telemetry"] = afm_telemetry
+    if precision_policy is not None:
+        design_metrics["precision_policy"] = precision_policy
+    if cache_stats is not None:
+        design_metrics["cache_stats"] = cache_stats
+    if harvested_candidates is not None:
+        design_metrics["harvested_candidates"] = harvested_candidates
     if binder_target_contact_mode == "mosaic_cdr":
         design_metrics.update(
             {
@@ -1407,6 +1785,7 @@ def _artifact_from_design_run(
                     ),
                     hotspot_loss_mode=hotspot_loss_mode,
                     binder_contact_indices=prompt_plan.cdr_indices or None,
+                    batch_index=batch_index,
                 )
             )
     if (
@@ -1435,48 +1814,56 @@ def _artifact_from_design_run(
                 framework_contact_penalty_scope=(
                     spec.mosaic_framework_contact_penalty_scope
                 ),
+                batch_index=batch_index,
             )
         )
 
     critic_metrics = _extract_metrics(critic_result, steps=spec.steps)
-    if design_run.last_confidence_fold is not None:
+    if early_exit_stopped:
+        critic_metrics["early_exit_stopped"] = True
+    if confidence_fold is not None:
         critic_metrics.update(
-            _confidence_scalar_metrics_from_capture(design_run.last_confidence_fold)
+            _confidence_scalar_metrics_from_capture(confidence_fold)
         )
         critic_metrics.update(
-            _plddt_metrics_from_capture(design_run.last_confidence_fold)
+            _plddt_metrics_from_capture(
+                confidence_fold,
+                batch_index=confidence_batch_index,
+            )
         )
     if (
         spec.structure_target is not None
-        and design_run.last_confidence_fold is not None
+        and confidence_fold is not None
     ):
         critic_metrics.update(
             _binder_target_iptm_metrics_from_capture(
                 spec.structure_target,
-                design_run.last_confidence_fold,
+                confidence_fold,
                 complex_iptm=critic_metrics.get("iptm"),
+                batch_index=confidence_batch_index,
             )
         )
         critic_metrics.update(
             _target_geometry_metrics_from_capture(
                 spec.structure_target,
-                design_run.last_confidence_fold,
+                confidence_fold,
             )
         )
         if target_geometry_drift.enabled:
             critic_metrics.update(
                 _target_geometry_drift_metrics_from_capture(
                     spec.structure_target,
-                    design_run.last_confidence_fold,
+                    confidence_fold,
                     target_indices=target_geometry_drift_indices,
                 )
             )
         critic_metrics.update(
             _hotspot_metrics_from_capture(
                 spec.structure_target,
-                design_run.last_confidence_fold,
+                confidence_fold,
                 contact_cutoff_angstrom=hotspot_critic_contact_cutoff_angstrom,
                 binder_contact_indices=prompt_plan.cdr_indices or None,
+                batch_index=confidence_batch_index,
             )
         )
     _progress(f"finished artifact candidate={spec.candidate_id}")
@@ -1485,7 +1872,7 @@ def _artifact_from_design_run(
         designed_sequence=designed_sequence,
         sequence_path=None,
         critic_name=spec.critic_name,
-        structure_path=structure_path.as_posix(),
+        structure_path=structure_path_str,
         design_metrics=design_metrics,
         critic_metrics=critic_metrics,
     )
@@ -1569,53 +1956,106 @@ def _load_tutorial_app(
     return app
 
 
+def _afm_report_to_dict(report: AfmActivationReport) -> dict[str, Any]:
+    return {
+        "available": report.available,
+        "active": report.active,
+        "backend": report.backend,
+        "converted_modules": list(report.converted_modules),
+        "esmc_patched": report.esmc_patched,
+        "mps_design_supported": report.mps_design_supported,
+        "declines": dict(report.declines),
+        "notes": list(report.notes),
+    }
+
+
 def _load_local_runtime_models(
     binder_design,
     *,
     inversion_model_name: str,
     critic_name: str,
+    kernel_backend: str | None = None,
 ) -> RuntimeModels:
+    global _LOCAL_ESMC_CACHE, _LOCAL_ESMC_CACHE_DEVICE
+
     esmc_snapshot = _resolve_esmc_snapshot()
     inversion_spec, critic_spec = _local_model_load_specs(
         inversion_model_name=inversion_model_name,
         critic_name=critic_name,
     )
-    # MPS uses the same unquantized FP32 ESMC encoder for folding and the
-    # differentiable masked-LM loss.  Sharing it avoids a second 6B copy.
-    esmc_model = None
-    if inversion_spec.device == "mps":
-        global _LOCAL_ESMC_CACHE, _LOCAL_ESMC_CACHE_DEVICE
+    device = inversion_spec.device
+    vram_gib = total_cuda_vram_gib() if device == "cuda" else None
+    precision = resolve_precision_policy(device, total_vram_gib=vram_gib)
+    if precision.esmc_dtype == "bf16" and hasattr(binder_design.torch, "bfloat16"):
+        esmc_torch_dtype = binder_design.torch.bfloat16
+    else:
+        esmc_torch_dtype = binder_design.torch.float32
+
+    if device == "mps":
         from esmfold2_pipeline.esm_adapter.mps import install_mps_compatibility
 
         if not binder_design.torch.backends.mps.is_available():
             raise RuntimeError("MPS is not available to torch in this process")
         install_mps_compatibility(binder_design.torch)
-        esmc_model = _load_pretrained_with_required_weights(
-            binder_design.ESMCForMaskedLM,
-            esmc_snapshot,
-            torch_dtype=binder_design.torch.float32,
-        ).to("mps").eval().requires_grad_(False)
-        _LOCAL_ESMC_CACHE = esmc_model.esmc
-        _LOCAL_ESMC_CACHE_DEVICE = "mps"
-    loaded_models: dict[_LocalModelLoadSpec, Any] = {}
 
-    def load_model(model_spec: _LocalModelLoadSpec):
+    # Share ONE ESMCForMaskedLM instance across both PLM loss and
+    # ESMFold2ExperimentalModel._esmc (eliminating the duplicate 12-24 GiB load).
+    esmc_model = _load_pretrained_with_required_weights(
+        binder_design.ESMCForMaskedLM,
+        esmc_snapshot,
+        torch_dtype=esmc_torch_dtype,
+    )
+    if device == "cuda" and hasattr(esmc_model, "cuda"):
+        esmc_model = esmc_model.cuda()
+    elif hasattr(esmc_model, "to"):
+        esmc_model = esmc_model.to(device)
+    if hasattr(esmc_model, "eval"):
+        esmc_model = esmc_model.eval()
+    if hasattr(esmc_model, "requires_grad_"):
+        esmc_model = esmc_model.requires_grad_(False)
+
+    shared_esmc_backbone = getattr(esmc_model, "esmc", None)
+    if shared_esmc_backbone is not None:
+        _LOCAL_ESMC_CACHE = shared_esmc_backbone
+        _LOCAL_ESMC_CACHE_DEVICE = device
+
+    loaded_models: dict[_LocalModelLoadSpec, Any] = {}
+    afm_reports: dict[str, dict[str, Any]] = {}
+    esmc_patched_once = False
+
+    def load_model(model_spec: _LocalModelLoadSpec, *, default_lm_dropout: float):
+        nonlocal esmc_patched_once
         if model_spec not in loaded_models:
-            loaded_models[model_spec] = _load_local_hf_esmfold2_model(
+            model = _load_local_hf_esmfold2_model(
                 binder_design,
                 model_spec.model_name,
-                lm_dropout=model_spec.lm_dropout,
+                lm_dropout=default_lm_dropout,
                 cache_esmc=model_spec.cache_esmc,
                 device=model_spec.device,
                 esmc_snapshot=esmc_snapshot,
+                kernel_backend=kernel_backend,
+                precision=precision,
+                patch_esmc=not esmc_patched_once,
             )
+            loaded_models[model_spec] = model
+            afm_report = getattr(model, "_esmfold2_afm_report", None)
+            if isinstance(afm_report, AfmActivationReport):
+                afm_reports[model_spec.model_name] = _afm_report_to_dict(afm_report)
+                if afm_report.esmc_patched:
+                    esmc_patched_once = True
         return loaded_models[model_spec]
 
     inversion_models = {
-        inversion_model_name: load_model(inversion_spec),
+        inversion_model_name: load_model(
+            inversion_spec,
+            default_lm_dropout=_LOCAL_INVERSION_LM_DROPOUT,
+        ),
     }
     critic_models = {
-        critic_name: load_model(critic_spec),
+        critic_name: load_model(
+            critic_spec,
+            default_lm_dropout=_LOCAL_CRITIC_LM_DROPOUT,
+        ),
     }
     if inversion_spec.device == "cuda" and getattr(binder_design, "COMPILE", False):
         compile_model = getattr(binder_design, "_apply_torch_compile", None)
@@ -1629,31 +2069,48 @@ def _load_local_runtime_models(
             compile_model(model)
             compiled_model_ids.add(model_id)
 
-    if esmc_model is None:
-        esmc_model = _load_pretrained_with_required_weights(
-            binder_design.ESMCForMaskedLM,
-            esmc_snapshot,
-            torch_dtype=binder_design.torch.float32,
-        )
-        if inversion_spec.device == "cuda":
-            esmc_model = esmc_model.cuda()
-        else:
-            esmc_model = esmc_model.to(inversion_spec.device)
-        esmc_model = esmc_model.eval().requires_grad_(False)
+    primary_afm_report = (
+        afm_reports.get(inversion_model_name)
+        or next(iter(afm_reports.values()), None)
+        or {
+            "available": False,
+            "active": False,
+            "backend": "stock",
+            "converted_modules": [],
+            "esmc_patched": False,
+            "mps_design_supported": False,
+            "declines": {},
+            "notes": [],
+        }
+    )
+    helpers: dict[str, Any] = {
+        "precision_policy": precision.to_dict(),
+        "afm_report": primary_afm_report,
+        "afm_reports": afm_reports,
+        "afm_backend": primary_afm_report.get("backend", "stock"),
+        "afm_active": bool(primary_afm_report.get("active", False)),
+        "template_bias_cache": TemplateBiasCache(),
+        "feature_cache": StaticTargetFeatureCache(),
+        "encoder_cache": TargetBinderESMCEncoderCache(),
+    }
     return RuntimeModels(
         inversion_models=inversion_models,
         critic_models=critic_models,
         esmc_model=esmc_model,
-        helpers={},
+        helpers=helpers,
     )
 
 
-def _get_or_load_local_design_runtime(spec: DesignSpec) -> _LocalDesignRuntime:
+def _get_or_load_local_design_runtime(
+    spec: DesignSpec,
+    *,
+    kernel_backend: str | None = None,
+) -> _LocalDesignRuntime:
     if _local_runtime_cache_disabled():
         _progress("local ESMFold2/ESMC runtime cache disabled for this process")
-        return _load_local_design_runtime(spec)
+        return _load_local_design_runtime(spec, kernel_backend=kernel_backend)
 
-    key = _local_runtime_cache_key(spec)
+    key = _local_runtime_cache_key(spec, kernel_backend=kernel_backend)
     cached = _LOCAL_DESIGN_RUNTIME_CACHE.get(key)
     if cached is not None:
         _progress(
@@ -1662,21 +2119,30 @@ def _get_or_load_local_design_runtime(spec: DesignSpec) -> _LocalDesignRuntime:
         )
         return cached
 
-    runtime = _load_local_design_runtime(spec)
+    runtime = _load_local_design_runtime(spec, kernel_backend=kernel_backend)
     _LOCAL_DESIGN_RUNTIME_CACHE[key] = runtime
     return runtime
 
 
-def _load_local_design_runtime(spec: DesignSpec) -> _LocalDesignRuntime:
+def _load_local_design_runtime(
+    spec: DesignSpec,
+    *,
+    kernel_backend: str | None = None,
+) -> _LocalDesignRuntime:
     _progress("loading ESM runtime helpers for local design")
     binder_design = load_esm_folding_runtime(spec.esm_repo)
     _progress("loading ESMFold2/ESMC models for local design loop")
-    runtime_models = _load_local_runtime_models(
-        binder_design,
-        inversion_model_name=(
+    load_kwargs: dict[str, Any] = {
+        "inversion_model_name": (
             spec.inversion_model_name or DEFAULT_ESMFOLD2_INVERSION_MODEL
         ),
-        critic_name=spec.critic_name,
+        "critic_name": spec.critic_name,
+    }
+    if kernel_backend is not None:
+        load_kwargs["kernel_backend"] = kernel_backend
+    runtime_models = _load_local_runtime_models(
+        binder_design,
+        **load_kwargs,
     )
     return _LocalDesignRuntime(
         binder_design=binder_design,
@@ -1689,7 +2155,11 @@ def _local_runtime_cache_disabled() -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _local_runtime_cache_key(spec: DesignSpec) -> _LocalRuntimeCacheKey:
+def _local_runtime_cache_key(
+    spec: DesignSpec,
+    *,
+    kernel_backend: str | None = None,
+) -> _LocalRuntimeCacheKey:
     inversion_model_name = spec.inversion_model_name or DEFAULT_ESMFOLD2_INVERSION_MODEL
     inversion_spec, critic_spec = _local_model_load_specs(
         inversion_model_name=inversion_model_name,
@@ -1701,6 +2171,7 @@ def _local_runtime_cache_key(spec: DesignSpec) -> _LocalRuntimeCacheKey:
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         inversion_model=inversion_spec,
         critic_model=critic_spec,
+        kernel_backend=kernel_backend,
     )
 
 
@@ -1715,18 +2186,17 @@ def _local_model_load_specs(
     inversion_model_name: str,
     critic_name: str,
 ) -> tuple[_LocalModelLoadSpec, _LocalModelLoadSpec]:
+    device = _local_model_device()
     return (
         _LocalModelLoadSpec(
             model_name=inversion_model_name,
-            lm_dropout=_LOCAL_INVERSION_LM_DROPOUT,
             cache_esmc=_LOCAL_MODEL_CACHE_ESMC,
-            device=_local_model_device(),
+            device=device,
         ),
         _LocalModelLoadSpec(
             model_name=critic_name,
-            lm_dropout=_LOCAL_CRITIC_LM_DROPOUT,
             cache_esmc=_LOCAL_MODEL_CACHE_ESMC,
-            device=_local_model_device(),
+            device=device,
         ),
     )
 
@@ -1746,6 +2216,9 @@ def _load_local_hf_esmfold2_model(
     cache_esmc: bool,
     device: str,
     esmc_snapshot: str,
+    kernel_backend: str | None = None,
+    precision: Any | None = None,
+    patch_esmc: bool = True,
 ):
     global _LOCAL_ESMC_CACHE, _LOCAL_ESMC_CACHE_DEVICE
 
@@ -1772,25 +2245,34 @@ def _load_local_hf_esmfold2_model(
                 _ESMC_BASE_ALLOWED_UNEXPECTED_KEY_PREFIXES
             ),
         )
-        if device == "cuda":
+        if device == "cuda" and hasattr(esmc_model, "bfloat16"):
             esmc_model = esmc_model.bfloat16()
         model._esmc = esmc_model.to(model.device).eval()
         if cache_esmc:
             _LOCAL_ESMC_CACHE = model._esmc
             _LOCAL_ESMC_CACHE_DEVICE = device
-    model.configure_lm_dropout(
-        lm_dropout,
-        force_lm_dropout_during_inference=True,
-    )
-    kernel_backend = (
-        "cuequivariance" if device == "cuda" and getattr(binder_design, "CUE_AVAILABLE", False) else None
-    )
-    model.set_kernel_backend(kernel_backend)
+    if hasattr(model, "configure_lm_dropout"):
+        model.configure_lm_dropout(
+            lm_dropout,
+            force_lm_dropout_during_inference=True,
+        )
     model = model.to(device=device).eval().requires_grad_(False)
+    eff_precision = (
+        resolve_precision_policy(device) if precision is None else precision
+    )
     if device == "mps":
         from esmfold2_pipeline.esm_adapter.mps import optimize_mps_trunk
 
         optimize_mps_trunk(model)
+    afm_report = activate_esmfold2_acceleration(
+        model,
+        esmc_model=getattr(model, "_esmc", None) if patch_esmc else None,
+        device=device,
+        kernel_backend=kernel_backend,
+        precision=eff_precision,
+    )
+    model._esmfold2_afm_report = afm_report
+    model._esmfold2_precision_policy = eff_precision
     return model
 
 
@@ -2074,12 +2556,19 @@ def _confidence_scalar_metrics_from_capture(
     return metrics
 
 
-def _plddt_metrics_from_capture(fold_result: dict[str, Any]) -> dict[str, Any]:
-    values = _plddt_b_factors_from_capture(fold_result)
+def _plddt_metrics_from_capture(
+    fold_result: dict[str, Any],
+    *,
+    batch_index: int = 0,
+) -> dict[str, Any]:
+    values = _plddt_b_factors_from_capture(fold_result, batch_index=batch_index)
     if values is None:
         return {}
 
-    target_length, binder_length = _fold_target_binder_lengths(fold_result)
+    target_length, binder_length = _fold_target_binder_lengths(
+        fold_result,
+        batch_index=batch_index,
+    )
     complex_values = values[: target_length + binder_length]
     target_values = values[:target_length] if target_length else np.asarray([])
     binder_values = (
@@ -2099,6 +2588,8 @@ def _plddt_metrics_from_capture(fold_result: dict[str, Any]) -> dict[str, Any]:
 
 def _plddt_b_factors_from_capture(
     fold_result: dict[str, Any] | None,
+    *,
+    batch_index: int = 0,
 ) -> np.ndarray | None:
     if fold_result is None:
         return None
@@ -2110,21 +2601,34 @@ def _plddt_b_factors_from_capture(
         return None
 
     values = _to_numpy_array(plddt).astype(float)
+    if values.ndim > 1:
+        if 0 <= batch_index < values.shape[0]:
+            values = values[batch_index]
+        else:
+            values = values[0]
     while values.ndim > 1:
         values = values[0]
     values = values.reshape(-1)
-    target_length, binder_length = _fold_target_binder_lengths(fold_result)
+    target_length, binder_length = _fold_target_binder_lengths(
+        fold_result,
+        batch_index=batch_index,
+    )
     total_length = target_length + binder_length
     if total_length > 0:
         values = values[:total_length]
     return _scale_plddt_to_100(values)
 
 
-def _fold_target_binder_lengths(fold_result: dict[str, Any]) -> tuple[int, int]:
+def _fold_target_binder_lengths(
+    fold_result: dict[str, Any],
+    *,
+    batch_index: int = 0,
+) -> tuple[int, int]:
     seq_list = fold_result.get("seq_list") or []
     if not seq_list:
         return 0, 0
-    target_sequence, binder_sequence = _split_complex_sequence(str(seq_list[0]))
+    idx = batch_index if 0 <= batch_index < len(seq_list) else 0
+    target_sequence, binder_sequence = _split_complex_sequence(str(seq_list[idx]))
     target_length = len(target_sequence.replace("|", "")) if target_sequence else 0
     binder_length = len(binder_sequence)
     return target_length, binder_length
@@ -2182,6 +2686,7 @@ def _binder_target_iptm_metrics_from_capture(
     fold_result: dict[str, Any],
     *,
     complex_iptm: Any,
+    batch_index: int = 0,
 ) -> dict[str, Any]:
     """Return logical-role iPTM plus legacy physical-chain diagnostics."""
 
@@ -2213,7 +2718,8 @@ def _binder_target_iptm_metrics_from_capture(
 
     matrix = _to_numpy_array(pair_chains_iptm).astype(float)
     if matrix.ndim == 3:
-        matrix = matrix[0]
+        idx = batch_index if 0 <= batch_index < matrix.shape[0] else 0
+        matrix = matrix[idx]
     if matrix.ndim != 2:
         return metrics
 
@@ -2947,6 +3453,56 @@ def _patched_fold_with_distogram_conditioning(
         binder_design.fold_and_get_distogram = original
 
 
+def _pad_inputs_list_to_max_atoms(
+    torch_module,
+    inputs_list: list[dict[str, Any]],
+    max_atoms: int | None,
+) -> list[dict[str, Any]]:
+    if max_atoms is None:
+        return inputs_list
+    padded_list: list[dict[str, Any]] = []
+    for features in inputs_list:
+        updated = dict(features)
+        for key, dim in _ATOM_FEATURE_DIMS.items():
+            if key in updated and int(updated[key].shape[dim]) != int(max_atoms):
+                updated[key] = _resize_tensor(
+                    torch_module,
+                    updated[key],
+                    dim=dim,
+                    size=int(max_atoms),
+                )
+        padded_list.append(updated)
+    return padded_list
+
+
+def _compute_cached_lm_z(
+    model: Any,
+    inputs: Mapping[str, Any],
+    *,
+    encoder_cache: TargetBinderESMCEncoderCache | None,
+    target_length: int,
+    target_sequences: tuple[str, ...] | list[str] | None,
+) -> Any | None:
+    if encoder_cache is None or not is_experimental_model_compatible(model):
+        return None
+    if inputs.get("input_ids") is None or inputs.get("lm_hidden_states") is not None:
+        return None
+    config = getattr(model, "config", None)
+    if float(getattr(config, "lm_mask_pct", 0.0) or 0.0) != 0.0:
+        return None
+    return encoder_cache.compute_lm_z(
+        model,
+        input_ids=inputs["input_ids"],
+        asym_id=inputs["asym_id"],
+        residue_index=inputs["residue_index"],
+        mol_type=inputs["mol_type"],
+        token_mask=inputs["token_attention_mask"],
+        target_length=target_length,
+        target_sequences=target_sequences,
+        lm_mask_pct=0.0,
+    )
+
+
 def _fold_and_get_distogram_for_sequence_target(
     binder_design,
     model,
@@ -2958,6 +3514,10 @@ def _fold_and_get_distogram_for_sequence_target(
     num_sampling_steps: int = 1,
     calculate_confidence: bool = False,
     seed: int | None = None,
+    feature_cache: StaticTargetFeatureCache | None = None,
+    encoder_cache: TargetBinderESMCEncoderCache | None = None,
+    lm_dropout_override: float | None = None,
+    output_mode: FoldOutputMode | None = None,
 ) -> dict:
     from esm.models.esmfold2 import (  # type: ignore
         ProteinInput,
@@ -2968,38 +3528,47 @@ def _fold_and_get_distogram_for_sequence_target(
     padded_design = binder_design.F.pad(design, (2, 11), mode="constant", value=0)
 
     token_lists = torch.argmax(padded_design, dim=-1)
-    designed_sequences = [
-        "".join(
-            binder_design.PROTEIN_3TO1[binder_design.TOKENS[int(token.item())]]
-            for token in token_list
-        )
-        for token_list in token_lists
-    ]
+    designed_sequences = decode_argmax_sequences(
+        token_lists,
+        tokens=binder_design.TOKENS,
+        protein_3to1=binder_design.PROTEIN_3TO1,
+    )
     seq_list = [
         f"{target_seq}|{binder_sequence}"
         for binder_sequence in designed_sequences
     ]
-    max_atoms = (
-        None
-        if len(seq_list) == 1
-        else ((len(seq_list[0]) - 1) * 14) // 32 * 32
-    )
+    target_chains = target_seq.split("|")
+    target_length = sum(len(chain_seq) for chain_seq in target_chains)
 
     inputs_list = []
-    for sequence in seq_list:
-        sequences = {
-            chain_sequence: [str(index)]
-            for index, chain_sequence in enumerate(sequence.split("|"))
-        }
-        inputs_raw = StructurePredictionInput(
-            sequences=[
-                ProteinInput(id=chain_id, sequence=chain_sequence, msa=None)
-                for chain_sequence, chain_id in sequences.items()
-            ]
-        )
-        inputs_list.append(
-            binder_design.prepare_esmfold2_tensors(inputs_raw, max_atoms=max_atoms)
-        )
+    for binder_sequence, sequence in zip(designed_sequences, seq_list):
+        def _build_features(seq: str = sequence) -> dict[str, Any]:
+            # Key by chain index, never by sequence string, so homodimer
+            # target chains (identical sequences) are all preserved.
+            chain_list = seq.split("|")
+            inputs_raw = StructurePredictionInput(
+                sequences=[
+                    ProteinInput(id=[str(index)], sequence=chain_sequence, msa=None)
+                    for index, chain_sequence in enumerate(chain_list)
+                ]
+            )
+            return binder_design.prepare_esmfold2_tensors(inputs_raw, max_atoms=None)
+
+        if feature_cache is not None:
+            features = feature_cache.get_prepared_features(
+                f"seq:{target_seq}",
+                binder_sequence,
+                max_atoms=None,
+                condition_key=("sequence",),
+                builder=_build_features,
+            )
+        else:
+            features = _build_features()
+        inputs_list.append(features)
+
+    if len(seq_list) > 1:
+        max_atoms = safe_max_atoms_for_inputs(inputs_list, align=32)
+        inputs_list = _pad_inputs_list_to_max_atoms(torch, inputs_list, max_atoms)
 
     inputs = {
         key: torch.stack([inp[key] for inp in inputs_list], dim=0).to(design.device)
@@ -3009,14 +3578,26 @@ def _fold_and_get_distogram_for_sequence_target(
         (target_one_hot.repeat(design.size(0), 1, 1), padded_design), dim=1
     )
 
-    with binder_design.seed_context(seed):
-        output = model(
-            **inputs,
-            num_diffusion_samples=1,
-            num_sampling_steps=num_sampling_steps,
-            num_loops=num_loops,
+    eff_output_mode = (
+        output_mode
+        if output_mode is not None
+        else resolve_fold_output_mode(
             calculate_confidence=calculate_confidence,
-            seed=seed,
+            need_coordinates=(num_loops > 1 and calculate_confidence),
+        )
+    )
+    precomputed_lm_z = _compute_cached_lm_z(
+        model,
+        inputs,
+        encoder_cache=encoder_cache,
+        target_length=target_length,
+        target_sequences=target_chains,
+    )
+    with binder_design.seed_context(seed):
+        extra = {"precomputed_lm_z": precomputed_lm_z, "lm_dropout_override": lm_dropout_override} if is_experimental_model_compatible(model) else {}
+        output = forward_experimental_model(
+            model, inputs=inputs, num_diffusion_samples=1, num_sampling_steps=num_sampling_steps,
+            num_loops=num_loops, seed=seed, output_mode=eff_output_mode, seed_context=binder_design.seed_context, **extra,
         )
 
     result: dict = {
@@ -3035,7 +3616,7 @@ def _fold_and_get_distogram_for_sequence_target(
         )
         _apply_logical_binder_target_iptm(
             result,
-            target_length=len(target_seq.replace("|", "")),
+            target_length=target_length,
             binder_length=len(designed_sequences[0]),
         )
     return result
@@ -3055,6 +3636,11 @@ def _fold_and_get_distogram_for_structure_target(
     num_sampling_steps: int = 1,
     calculate_confidence: bool = False,
     seed: int | None = None,
+    template_bias_cache: TemplateBiasCache | None = None,
+    feature_cache: StaticTargetFeatureCache | None = None,
+    encoder_cache: TargetBinderESMCEncoderCache | None = None,
+    lm_dropout_override: float | None = None,
+    output_mode: FoldOutputMode | None = None,
 ) -> dict:
     from esm.models.esmfold2 import (  # type: ignore
         ProteinInput,
@@ -3075,17 +3661,13 @@ def _fold_and_get_distogram_for_structure_target(
         )
 
     token_lists = torch.argmax(padded_design, dim=-1)
-    designed_seq = [
-        "".join(
-            binder_design.PROTEIN_3TO1[binder_design.TOKENS[int(tkn.item())]]
-            for tkn in token_list
-        )
-        for token_list in token_lists
-    ]
+    designed_seq = decode_argmax_sequences(
+        token_lists,
+        tokens=binder_design.TOKENS,
+        protein_3to1=binder_design.PROTEIN_3TO1,
+    )
     seq_list = ["|".join([*target_sequences, seq]) for seq in designed_seq]
     binder_length = len(designed_seq[0])
-    total_length = target_length + binder_length
-    max_atoms = None if len(seq_list) == 1 else (total_length * 14) // 32 * 32
 
     inputs_list = []
     binder_chain_id = _binder_chain_id(target_chain_ids)
@@ -3094,26 +3676,54 @@ def _fold_and_get_distogram_for_structure_target(
         if condition_distograms and condition_assembly
         else ()
     )
+    target_cache_key = (
+        template_bias_cache.structure_digest(structure_target).hex()
+        if template_bias_cache is not None
+        else f"struct:{structure_target.source_path}"
+    )
+    pair_key = tuple(
+        sorted(
+            (str(a.canonical_chain_id), str(b.canonical_chain_id))
+            for a, b in assembly_pairs
+        )
+    )
+    condition_key = (bool(condition_distograms), bool(condition_assembly), pair_key)
     for binder_sequence in designed_seq:
-        inputs_raw = StructurePredictionInput(
-            sequences=[
-                ProteinInput(id=chain_id, sequence=sequence, msa=None)
-                for chain_id, sequence in zip(target_chain_ids, target_sequences)
-            ]
-            + [
-                ProteinInput(id=binder_chain_id, sequence=binder_sequence, msa=None),
-            ],
-            distogram_conditioning=None,
-        )
-        inputs_list.append(
-            binder_design.prepare_esmfold2_tensors(inputs_raw, max_atoms=max_atoms)
-        )
-        if condition_distograms:
-            _apply_target_distogram_conditioning(
-                inputs_list[-1],
-                structure_target=structure_target,
-                assembly_pairs=assembly_pairs,
+        def _build_struct_features(bseq: str = binder_sequence) -> dict[str, Any]:
+            inputs_raw = StructurePredictionInput(
+                sequences=[
+                    ProteinInput(id=chain_id, sequence=sequence, msa=None)
+                    for chain_id, sequence in zip(target_chain_ids, target_sequences)
+                ]
+                + [
+                    ProteinInput(id=binder_chain_id, sequence=bseq, msa=None),
+                ],
+                distogram_conditioning=None,
             )
+            features = binder_design.prepare_esmfold2_tensors(inputs_raw, max_atoms=None)
+            if condition_distograms:
+                _apply_target_distogram_conditioning(
+                    features,
+                    structure_target=structure_target,
+                    assembly_pairs=assembly_pairs,
+                )
+            return features
+
+        if feature_cache is not None:
+            features = feature_cache.get_prepared_features(
+                target_cache_key,
+                binder_sequence,
+                max_atoms=None,
+                condition_key=condition_key,
+                builder=_build_struct_features,
+            )
+        else:
+            features = _build_struct_features()
+        inputs_list.append(features)
+
+    if len(seq_list) > 1:
+        max_atoms = safe_max_atoms_for_inputs(inputs_list, align=32)
+        inputs_list = _pad_inputs_list_to_max_atoms(torch, inputs_list, max_atoms)
 
     _inspect_structure_target_distogram_tensors(
         inputs_list[0],
@@ -3138,20 +3748,38 @@ def _fold_and_get_distogram_for_structure_target(
         binder_length=binder_length,
         enabled=condition_distograms,
         assembly_pairs=assembly_pairs,
+        template_bias_cache=template_bias_cache,
+        feature_cache=feature_cache,
+    )
+    eff_output_mode = (
+        output_mode
+        if output_mode is not None
+        else resolve_fold_output_mode(
+            calculate_confidence=calculate_confidence,
+            need_coordinates=(num_loops > 1 and calculate_confidence),
+        )
+    )
+    precomputed_lm_z = _compute_cached_lm_z(
+        model,
+        inputs,
+        encoder_cache=encoder_cache,
+        target_length=target_length,
+        target_sequences=target_sequences,
     )
     with binder_design.seed_context(seed):
-        with _patched_model_folding_trunk_with_distogram_template(
-            model,
-            template_pair_bias,
-        ):
-            output = model(
-                **inputs,
-                num_diffusion_samples=1,
-                num_sampling_steps=num_sampling_steps,
-                num_loops=num_loops,
-                calculate_confidence=calculate_confidence,
-                seed=seed,
+        if is_experimental_model_compatible(model):
+            output = forward_experimental_model(
+                model, inputs=inputs, num_diffusion_samples=1, num_sampling_steps=num_sampling_steps,
+                num_loops=num_loops, seed=seed, output_mode=eff_output_mode,
+                template_pair_bias=template_pair_bias, precomputed_lm_z=precomputed_lm_z,
+                lm_dropout_override=lm_dropout_override, seed_context=binder_design.seed_context,
             )
+        else:
+            with _patched_model_folding_trunk_with_distogram_template(model, template_pair_bias):
+                output = forward_experimental_model(
+                    model, inputs=inputs, num_diffusion_samples=1, num_sampling_steps=num_sampling_steps,
+                    num_loops=num_loops, seed=seed, output_mode=eff_output_mode, seed_context=binder_design.seed_context,
+                )
 
     result: dict = {
         "distogram_logits": output["distogram_logits"],
@@ -3297,29 +3925,23 @@ def _build_distogram_template_pair_bias(
     binder_length: int,
     enabled: bool,
     assembly_pairs: tuple[tuple[Any, Any], ...] = (),
+    template_bias_cache: TemplateBiasCache | None = None,
+    feature_cache: StaticTargetFeatureCache | None = None,
 ):
     if not enabled:
-        return None
-
-    distances_np, mask_np = _target_distogram_conditioning_matrix(
-        structure_target,
-        binder_length=binder_length,
-        assembly_pairs=assembly_pairs,
-    )
-    if not mask_np.any():
         return None
 
     torch = binder_design.torch
     res_type_soft = inputs["res_type_soft"]
     batch_size = int(res_type_soft.shape[0])
     total_length = int(res_type_soft.shape[1])
-    if distances_np.shape != (total_length, total_length):
-        raise ValueError(
-            "template distogram shape does not match model input length: "
-            f"{distances_np.shape} != {(total_length, total_length)}"
-        )
 
     if os.environ.get(_TEMPLATE_DISTOGRAM_INJECTION_DISABLE_ENV):
+        _distances_np, mask_np = _target_distogram_conditioning_matrix(
+            structure_target,
+            binder_length=binder_length,
+            assembly_pairs=assembly_pairs,
+        )
         _log_template_distogram_injection_once(
             model,
             enabled=False,
@@ -3340,66 +3962,68 @@ def _build_distogram_template_pair_bias(
             "model.confidence_head.boundaries"
         )
 
-    device = res_type_soft.device
-    cache_key = None
-    if device.type == "mps":
-        # Conditioning depends on the target and model weights, not the soft
-        # binder sequence. Reuse the detached bias for this frozen model.
-        digest = hashlib.sha256(distances_np.tobytes())
-        digest.update(mask_np.tobytes())
-        cache_key = (
-            digest.digest(), batch_size, str(device), str(embedding.weight.dtype),
-            embedding.weight._version, boundaries._version,
-        )
-        cached = getattr(model, "_esmfold2_mps_template_cache", None)
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
-    with torch.no_grad():
-        distances = torch.as_tensor(
-            distances_np,
-            dtype=torch.float32,
-            device=device,
-        ).unsqueeze(0)
-        mask = torch.as_tensor(mask_np, dtype=torch.bool, device=device).unsqueeze(0)
-        if batch_size != 1:
-            distances = distances.repeat(batch_size, 1, 1)
-            mask = mask.repeat(batch_size, 1, 1)
-        boundaries = boundaries.to(device=device, dtype=distances.dtype)
-        bins = (distances.unsqueeze(-1) > boundaries).sum(dim=-1).long()
-        pair_bias = embedding(bins).detach()
-        pair_bias = pair_bias * mask.unsqueeze(-1).to(dtype=pair_bias.dtype)
-        pair_bias_float = pair_bias.float()
-        pair_bias_l2 = float(pair_bias_float.norm().item())
-        if device.type == "mps":
-            # The pair bias is already zero outside the mask. Avoid a large
-            # boolean-index gather used only for this diagnostic: on MPS it
-            # intermittently produced corrupt indices in long-running designs.
-            active_count = int(mask_np.sum()) * batch_size * int(pair_bias.shape[-1])
-            pair_bias_abs_mean = (
-                float(pair_bias_float.abs().sum().item()) / active_count
-                if active_count else 0.0
+    cache = template_bias_cache
+    if cache is None:
+        cache = getattr(model, "_esmfold2_template_bias_cache", None)
+        if not isinstance(cache, TemplateBiasCache):
+            cache = TemplateBiasCache()
+            try:
+                model._esmfold2_template_bias_cache = cache
+            except Exception:
+                pass
+    structure_digest = cache.structure_digest(structure_target)
+    target_key = structure_digest.hex()
+
+    def _matrix_builder() -> tuple[np.ndarray, np.ndarray]:
+        if feature_cache is not None:
+            distances_np, mask_np = feature_cache.get_distogram_matrices(
+                target_key,
+                binder_length=binder_length,
+                assembly_pairs=assembly_pairs,
+                builder=lambda: _target_distogram_conditioning_matrix(
+                    structure_target,
+                    binder_length=binder_length,
+                    assembly_pairs=assembly_pairs,
+                ),
             )
         else:
-            active_values = pair_bias_float[mask.unsqueeze(-1).expand_as(pair_bias_float)]
-            pair_bias_abs_mean = (
-                float(active_values.abs().mean().item())
-                if int(active_values.numel())
-                else 0.0
+            distances_np, mask_np = _target_distogram_conditioning_matrix(
+                structure_target,
+                binder_length=binder_length,
+                assembly_pairs=assembly_pairs,
             )
-    _log_template_distogram_injection_once(
-        model,
-        enabled=True,
-        reason="using confidence_head.dist_bin_pairwise_embed",
+        if distances_np.shape != (total_length, total_length):
+            raise ValueError(
+                "template distogram shape does not match model input length: "
+                f"{distances_np.shape} != {(total_length, total_length)}"
+            )
+        return distances_np, mask_np
+
+    return cache.get_or_build(
+        structure_target=structure_target,
+        structure_digest=structure_digest,
+        assembly_pairs=assembly_pairs,
+        binder_length=binder_length,
         batch_size=batch_size,
-        total_length=total_length,
-        masked_pair_count=int(mask_np.sum()),
-        assembly_pair_count=len(assembly_pairs),
-        pair_bias_l2=pair_bias_l2,
-        pair_bias_abs_mean=pair_bias_abs_mean,
+        device=res_type_soft.device,
+        embedding=embedding,
+        boundaries=boundaries,
+        matrix_builder=_matrix_builder,
+        torch_module=torch,
+        diagnostics_callback=lambda l2, abs_mean, masked_pairs: (
+            _log_template_distogram_injection_once(
+                model,
+                enabled=True,
+                reason="using confidence_head.dist_bin_pairwise_embed",
+                batch_size=batch_size,
+                total_length=total_length,
+                masked_pair_count=masked_pairs,
+                assembly_pair_count=len(assembly_pairs),
+                pair_bias_l2=l2,
+                pair_bias_abs_mean=abs_mean,
+            )
+        ),
     )
-    if cache_key is not None:
-        model._esmfold2_mps_template_cache = (cache_key, pair_bias)
-    return pair_bias
 
 
 def _distogram_template_embedding(model):
@@ -3735,10 +4359,11 @@ def _hotspot_design_contact_probability_metrics(
     contact_probability_target: float,
     hotspot_loss_mode: str,
     binder_contact_indices: tuple[int, ...] | None = None,
+    batch_index: int = 0,
 ) -> dict[str, float | int | str | bool]:
     if not hotspot_indices:
         return {}
-    binder_sequence = _binder_sequence_from_fold(fold_result)
+    binder_sequence = _binder_sequence_from_fold(fold_result, batch_index=batch_index)
     scores = _hotspot_contact_probability_scores(
         binder_design,
         fold_result["distogram_logits"],
@@ -3748,7 +4373,8 @@ def _hotspot_design_contact_probability_metrics(
         hotspot_num_contacts=hotspot_num_contacts,
         binder_contact_indices=binder_contact_indices,
     ).detach()
-    first_batch_scores = scores[0]
+    lane_idx = batch_index if 0 <= batch_index < scores.shape[0] else 0
+    first_batch_scores = scores[lane_idx]
     satisfied = bool((first_batch_scores >= contact_probability_target).all().item())
     return {
         "hotspot_design_contact_probability_max": float(
@@ -3785,8 +4411,9 @@ def _mosaic_cdr_design_contact_probability_metrics(
     framework_contact_penalty_cutoff_angstrom: float,
     framework_contact_probability_threshold: float,
     framework_contact_penalty_scope: str,
+    batch_index: int = 0,
 ) -> dict[str, float | int | str | bool]:
-    binder_sequence = _binder_sequence_from_fold(fold_result)
+    binder_sequence = _binder_sequence_from_fold(fold_result, batch_index=batch_index)
     binder_length = len(binder_sequence)
     scores = _mosaic_cdr_contact_probability_scores(
         binder_design,
@@ -3797,7 +4424,8 @@ def _mosaic_cdr_design_contact_probability_metrics(
         num_target_contacts=num_target_contacts,
         hotspot_indices=hotspot_indices,
     ).detach()
-    first_batch_scores = scores[0]
+    lane_idx = batch_index if 0 <= batch_index < scores.shape[0] else 0
+    first_batch_scores = scores[lane_idx]
     mosaic_loss = _compute_mosaic_cdr_contact_loss(
         binder_design,
         fold_result["distogram_logits"],
@@ -3807,6 +4435,7 @@ def _mosaic_cdr_design_contact_probability_metrics(
         num_target_contacts=num_target_contacts,
         hotspot_indices=hotspot_indices,
     ).detach()
+    loss_idx = batch_index if 0 <= batch_index < mosaic_loss.shape[0] else 0
     metrics: dict[str, float | int | str | bool] = {
         "mosaic_cdr_contact_scope": (
             "target_hotspots" if hotspot_indices else "target_all"
@@ -3820,7 +4449,7 @@ def _mosaic_cdr_design_contact_probability_metrics(
         "mosaic_cdr_contact_probability_min": float(
             first_batch_scores.min().item()
         ),
-        "mosaic_cdr_contact_loss": float(mosaic_loss[0].item()),
+        "mosaic_cdr_contact_loss": float(mosaic_loss[loss_idx].item()),
         "mosaic_cdr_contact_cutoff_angstrom": float(contact_cutoff_angstrom),
         "mosaic_cdr_num_target_contacts": int(num_target_contacts),
     }
@@ -3854,11 +4483,13 @@ def _mosaic_cdr_design_contact_probability_metrics(
     metrics["mosaic_framework_contact_penalty_target_scope"] = (
         _framework_penalty_target_scope_label(framework_penalty_hotspot_indices)
     )
+    fw_loss_idx = batch_index if 0 <= batch_index < framework_penalty.shape[0] else 0
     metrics["mosaic_framework_contact_penalty_loss"] = float(
-        framework_penalty[0].item()
+        framework_penalty[fw_loss_idx].item()
     )
     if int(framework_scores.shape[-1]) > 0:
-        first_batch_framework = framework_scores[0]
+        fw_idx = batch_index if 0 <= batch_index < framework_scores.shape[0] else 0
+        first_batch_framework = framework_scores[fw_idx]
         metrics["mosaic_framework_contact_probability_max"] = float(
             first_batch_framework.max().item()
         )
@@ -3893,16 +4524,18 @@ def _hotspot_metrics_from_capture(
     *,
     contact_cutoff_angstrom: float,
     binder_contact_indices: tuple[int, ...] | None = None,
+    batch_index: int = 0,
 ) -> dict[str, float | int]:
     hotspot_indices = _target_global_hotspot_indices(structure_target)
     if not hotspot_indices:
         return {}
 
+    binder_sequence = _binder_sequence_from_fold(fold_result, batch_index=batch_index)
     metrics = compute_fold_hotspot_contact_metrics(
         fold_result["inputs"],
         fold_result["output"],
         target_sequence=_structure_target_sequence(structure_target),
-        binder_sequence=_binder_sequence_from_fold(fold_result),
+        binder_sequence=binder_sequence,
         hotspot_indices=hotspot_indices,
         contact_cutoff_angstrom=contact_cutoff_angstrom,
     )
@@ -3912,7 +4545,7 @@ def _hotspot_metrics_from_capture(
             fold_result["inputs"],
             fold_result["output"],
             target_sequence=_structure_target_sequence(structure_target),
-            binder_sequence=_binder_sequence_from_fold(fold_result),
+            binder_sequence=binder_sequence,
             hotspot_indices=hotspot_indices,
             contact_cutoff_angstrom=contact_cutoff_angstrom,
             binder_indices=binder_contact_indices,
@@ -3921,6 +4554,7 @@ def _hotspot_metrics_from_capture(
         structure_target,
         fold_result,
         contact_cutoff_angstrom=contact_cutoff_angstrom,
+        batch_index=batch_index,
     )
     result = {
         "hotspot_critic_contact_cutoff_angstrom": (
@@ -3999,10 +4633,11 @@ def _hotspot_metrics_by_chain_from_capture(
     fold_result: dict[str, Any],
     *,
     contact_cutoff_angstrom: float,
+    batch_index: int = 0,
 ) -> dict[str, dict[str, float | int | list[int]]]:
     spans = {span.chain_id: span for span in _target_chain_spans(structure_target)}
     target_sequence = _structure_target_sequence(structure_target)
-    binder_sequence = _binder_sequence_from_fold(fold_result)
+    binder_sequence = _binder_sequence_from_fold(fold_result, batch_index=batch_index)
     by_chain: dict[str, dict[str, float | int | list[int]]] = {}
     for chain in structure_target.chains:
         if not chain.hotspot_indices:
@@ -4044,11 +4679,16 @@ def _hotspot_metrics_by_chain_from_capture(
     return by_chain
 
 
-def _binder_sequence_from_fold(fold_result: dict[str, Any]) -> str:
+def _binder_sequence_from_fold(
+    fold_result: dict[str, Any],
+    *,
+    batch_index: int = 0,
+) -> str:
     seq_list = fold_result.get("seq_list") or []
     if not seq_list:
         raise ValueError("fold result did not include seq_list")
-    sequence = str(seq_list[0])
+    idx = batch_index if 0 <= batch_index < len(seq_list) else 0
+    sequence = str(seq_list[idx])
     if "|" not in sequence:
         raise ValueError("fold result sequence does not contain target|binder separator")
     return sequence.rsplit("|", 1)[1]

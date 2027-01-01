@@ -12,7 +12,12 @@ from esmfold2_pipeline.artifacts import write_text_atomic
 from esmfold2_pipeline.esm_adapter import DesignCandidateArtifact
 from esmfold2_pipeline.execution import run_campaign
 from esmfold2_pipeline.planning import plan_campaign
-from esmfold2_pipeline.reports import aggregate_campaign, export_campaign, select_campaign
+from esmfold2_pipeline.reports import (
+    aggregate_campaign,
+    export_campaign,
+    exports as exports_module,
+    select_campaign,
+)
 
 
 class ExportReportsTest(unittest.TestCase):
@@ -629,6 +634,65 @@ output: {campaign_dir}
                     ("2", "il2_asn88_il2rb_mp_seed1"),
                 ],
             )
+
+    def test_validation_manifest_fields_include_mol1_pose_columns(self) -> None:
+        expected = [
+            "pose_schema",
+            "pose_status",
+            "rejection_reason",
+            "ib_rmsd",
+            "epitope_rmsd",
+            "fnat",
+            "global_binder_rmsd",
+            "validation_iptm_source",
+            "validation_best_iptm",
+            "samples_parsed",
+            "sample_pose_pass_fraction",
+        ]
+        for field_name in expected:
+            self.assertIn(field_name, exports_module.VALIDATION_MANIFEST_FIELDS)
+            self.assertIn(
+                field_name,
+                exports_module.VALIDATION_STRUCTURES_MANIFEST_FIELDS,
+            )
+        compact = exports_module._compact_ranking_row(
+            {
+                "final_rank": 1,
+                "candidate_id": "cand_mol1",
+                "designed_sequence": "ACDE",
+                "binder_length": 4,
+                "final_score": 0.85,
+                "selection_rank": 1,
+                "esm_iptm": 0.8,
+                "validator_rank": 1,
+                "validator_iptm": 0.88,
+                "validator_ipsae": 0.76,
+                "binder_ca_rmsd_after_target_alignment": 1.1,
+                "pose_status": "ok",
+                "ib_rmsd": 1.0,
+                "epitope_rmsd": 1.2,
+                "fnat": 0.85,
+                "secondary_validator_model": "protenix-v2",
+                "secondary_validator_iptm": 0.9,
+                "secondary_validator_ipsae": 0.82,
+                "secondary_validator_passed": True,
+                "source_structure_path": "esmfold2/a.pdb",
+                "validated_structure_path": "validation/mol_1/a.cif",
+            }
+        )
+        fields = exports_module._compact_ranking_fields([compact])
+        self.assertIn("pose_status", fields)
+        self.assertIn("ib_rmsd", fields)
+        self.assertIn("epitope_rmsd", fields)
+        self.assertIn("fnat", fields)
+        self.assertIn("secondary_validator_model", fields)
+        self.assertIn("secondary_validator_iptm", fields)
+        self.assertIn("secondary_validator_ipsae", fields)
+        self.assertIn("secondary_validator_passed", fields)
+        self.assertEqual(
+            fields[-2:],
+            ["esmfold2_structure", "validator_structure"],
+        )
 
 
 def _fake_design_artifact(**kwargs) -> DesignCandidateArtifact:

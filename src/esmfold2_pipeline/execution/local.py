@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+import inspect
 import os
 from pathlib import Path
 import socket
 import threading
 from types import TracebackType
+from typing import Any
 
-from esmfold2_pipeline.config import load_campaign_config
+from esmfold2_pipeline.config import (
+    EARLY_EXIT_MODES,
+    load_campaign_config,
+    resolve_kernel_backend_name,
+)
 from esmfold2_pipeline.db import CampaignStore, connect_database, initialize_database
 from esmfold2_pipeline.esm_adapter import run_binder_design_artifact
+from esmfold2_pipeline.esm_adapter.afm_bridge import release_accelerator_memory
 from esmfold2_pipeline.planning import semantic_candidate_id
 from esmfold2_pipeline.structure import parse_structure_target
 from esmfold2_pipeline.execution.recovery import (
@@ -18,6 +25,11 @@ from esmfold2_pipeline.execution.recovery import (
     stale_before_timestamp,
 )
 from esmfold2_pipeline.validation import enqueue_msa_prefetch_for_candidate
+
+
+_KERNEL_BACKEND_ENV = "ESMFOLD2_KERNEL_BACKEND"
+_EARLY_EXIT_MODE_ENV = "ESMFOLD2_EARLY_EXIT_MODE"
+_DESIGN_BATCH_SIZE_ENV = "ESMFOLD2_DESIGN_BATCH_SIZE"
 
 
 @dataclass(frozen=True)
@@ -37,6 +49,9 @@ def run_campaign(
     heartbeat_interval_seconds: float = 30.0,
     stale_after_seconds: float | None = None,
     disable_hf_xet: bool = True,
+    kernel_backend: str | None = None,
+    early_exit_mode: str | None = None,
+    design_batch_size: int | None = None,
 ) -> RunCampaignResult:
     if heartbeat_interval_seconds <= 0:
         raise ValueError("heartbeat_interval_seconds must be positive")
@@ -56,6 +71,35 @@ def run_campaign(
     steps = campaign_config.steps
     inversion_model_name = campaign_config.inversion_model_name
     critic_name = campaign_config.critic_name
+    resolved_kernel_backend = _resolve_kernel_backend_override(
+        kernel_backend,
+        campaign_config,
+    )
+    resolved_early_exit_mode = _resolve_early_exit_mode_override(
+        early_exit_mode,
+        campaign_config,
+    )
+    resolved_design_batch_size = _resolve_design_batch_size_override(
+        design_batch_size,
+        campaign_config,
+    )
+    validation_cfg = getattr(campaign_config, "validation", None)
+    resolved_min_esm_iptm = (
+        getattr(validation_cfg, "min_esm_iptm", None)
+        if validation_cfg is not None
+        else None
+    )
+    optional_design_kwargs = _filter_optional_design_kwargs(
+        run_binder_design_artifact,
+        kernel_backend=resolved_kernel_backend,
+        early_exit_mode=resolved_early_exit_mode,
+        design_batch_size=resolved_design_batch_size,
+        harvest_extra_candidates=getattr(
+            campaign_config, "harvest_extra_candidates", 0
+        ),
+        min_esm_iptm=resolved_min_esm_iptm,
+    )
+    release_device = os.environ.get("ESMFOLD2_PIPELINE_DEVICE", "cuda")
 
     conn = initialize_database(root / "campaign.sqlite")
     store = CampaignStore(conn)
@@ -189,6 +233,7 @@ def run_campaign(
                         target_geometry_drift=campaign_config.target_geometry_drift,
                         disable_hf_xet=disable_hf_xet,
                         artifact_stem=cid,
+                        **optional_design_kwargs,
                     )
                 store.record_completed_candidate(
                     candidate_id=artifact.candidate_id,
@@ -223,15 +268,92 @@ def run_campaign(
                     attempt_id=claim.attempt_id,
                     error_message=str(exc),
                 )
+                release_accelerator_memory(release_device)
                 raise
     finally:
         conn.close()
+        release_accelerator_memory(release_device)
 
     return RunCampaignResult(
         completed_shards=completed,
         skipped_no_pending=completed == 0,
         recovered_stale_shards=recovered_stale,
     )
+
+
+def _resolve_kernel_backend_override(explicit: str | None, campaign_config: Any) -> str | None:
+    if explicit is not None and str(explicit).strip():
+        return resolve_kernel_backend_name(str(explicit).strip(), field_name="kernel_backend")
+    env_value = (os.environ.get(_KERNEL_BACKEND_ENV) or "").strip()
+    if env_value:
+        return resolve_kernel_backend_name(env_value, field_name=_KERNEL_BACKEND_ENV)
+    return getattr(campaign_config, "kernel_backend", None)
+
+
+def _resolve_early_exit_mode_override(explicit: str | None, campaign_config: Any) -> str | None:
+    if explicit is not None and str(explicit).strip():
+        mode, source = str(explicit).strip().lower(), "early_exit_mode"
+    else:
+        env_value = (os.environ.get(_EARLY_EXIT_MODE_ENV) or "").strip()
+        if not env_value:
+            return getattr(campaign_config, "early_exit_mode", None)
+        mode, source = env_value.lower(), _EARLY_EXIT_MODE_ENV
+    if mode not in EARLY_EXIT_MODES:
+        raise ValueError(f"{source} must be one of: {', '.join(sorted(EARLY_EXIT_MODES))}; got {mode!r}")
+    return mode
+
+
+def _resolve_design_batch_size_override(explicit: int | None, campaign_config: Any) -> int | None:
+    if explicit is not None:
+        raw, source, is_env = explicit, "design_batch_size", False
+    else:
+        env_value = (os.environ.get(_DESIGN_BATCH_SIZE_ENV) or "").strip()
+        if not env_value:
+            return getattr(campaign_config, "design_batch_size", None)
+        raw, source, is_env = env_value, _DESIGN_BATCH_SIZE_ENV, True
+    if isinstance(raw, bool):
+        raise ValueError(f"{source} must be a positive integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        suffix = f"; got {raw!r}" if is_env else ""
+        raise ValueError(f"{source} must be a positive integer{suffix}") from exc
+    if value <= 0:
+        suffix = f"; got {value}" if is_env else ""
+        raise ValueError(f"{source} must be positive{suffix}")
+    return value
+
+
+def _filter_optional_design_kwargs(
+    design_fn: Any,
+    *,
+    kernel_backend: Any,
+    early_exit_mode: Any,
+    design_batch_size: Any,
+    harvest_extra_candidates: Any,
+    min_esm_iptm: Any = None,
+) -> dict[str, Any]:
+    candidates = {
+        k: v
+        for k, v in (
+            ("kernel_backend", kernel_backend),
+            ("early_exit_mode", early_exit_mode),
+            ("design_batch_size", design_batch_size),
+            ("min_esm_iptm", min_esm_iptm),
+        )
+        if v is not None
+    }
+    if harvest_extra_candidates:
+        candidates["harvest_extra_candidates"] = harvest_extra_candidates
+    if not candidates:
+        return {}
+    try:
+        params = inspect.signature(design_fn).parameters
+    except (TypeError, ValueError):
+        return candidates
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return candidates
+    return {k: v for k, v in candidates.items() if k in params}
 
 
 class _ShardHeartbeat(AbstractContextManager["_ShardHeartbeat"]):

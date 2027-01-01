@@ -4,12 +4,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import sqlite3
+import time
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_BUSY_TIMEOUT_MS = 30_000
+
+
+class ValidationLeaseLostError(RuntimeError):
+    """Raised when a validation worker tries to finalize a task whose lease moved."""
 
 
 @dataclass(frozen=True)
@@ -31,6 +36,7 @@ class ValidationClaim:
     model_name: str
     validation_config_hash: str
     selection_rank: int | None
+    attempt_count: int = 1
 
 
 @dataclass(frozen=True)
@@ -1030,6 +1036,27 @@ class CampaignStore:
             self.conn.rollback()
             raise
 
+    def claim_next_pending_validation_task(
+        self,
+        *,
+        worker_id: str,
+        hostname: str | None = None,
+        pid: int | None = None,
+        gpu_id: str | None = None,
+        model_name: str | None = None,
+        validation_config_hash: str | None = None,
+    ) -> ValidationClaim | None:
+        claims = self.claim_next_pending_validation_tasks(
+            worker_id=worker_id,
+            batch_size=1,
+            hostname=hostname,
+            pid=pid,
+            gpu_id=gpu_id,
+            model_name=model_name,
+            validation_config_hash=validation_config_hash,
+        )
+        return claims[0] if claims else None
+
     def claim_next_pending_validation_tasks(
         self,
         *,
@@ -1038,18 +1065,36 @@ class CampaignStore:
         hostname: str | None = None,
         pid: int | None = None,
         gpu_id: str | None = None,
+        model_name: str | None = None,
+        validation_config_hash: str | None = None,
     ) -> list[ValidationClaim]:
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
+        if model_name is not None and not model_name.strip():
+            raise ValueError("model_name filter must be non-empty when provided")
+        if validation_config_hash is not None and not validation_config_hash.strip():
+            raise ValueError(
+                "validation_config_hash filter must be non-empty when provided"
+            )
 
         now = _utc_now()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            rows = self.conn.execute(
-                """
+            filters: list[str] = []
+            params: list[Any] = []
+            if model_name is not None:
+                filters.append("AND validation_tasks.model_name = ?")
+                params.append(model_name)
+            if validation_config_hash is not None:
+                filters.append("AND validation_tasks.validation_config_hash = ?")
+                params.append(validation_config_hash)
+            def _pending_query(extra_filters: list[str]) -> str:
+                filter_sql = "\n                  ".join(extra_filters)
+                return f"""
                 SELECT *
                 FROM validation_tasks
                 WHERE validation_tasks.status = 'pending'
+                  {filter_sql}
                   AND validation_tasks.attempt_count < validation_tasks.max_attempts
                   AND NOT EXISTS (
                       SELECT 1
@@ -1060,14 +1105,22 @@ class CampaignStore:
                         AND dep.validation_config_hash = validation_tasks.validation_config_hash
                         AND job.status NOT IN ('ready', 'skipped')
                   )
-                ORDER BY
-                    selection_rank IS NULL,
-                    selection_rank,
-                    validation_id
+                ORDER BY selection_rank IS NULL, selection_rank, validation_id
                 LIMIT ?
-                """,
-                (batch_size,),
-            ).fetchall()
+                """
+
+            if validation_config_hash is None and batch_size > 1:
+                first_row = self.conn.execute(_pending_query(filters), (*params, 1)).fetchone()
+                if first_row is None:
+                    self.conn.commit()
+                    return []
+                pinned_hash = str(first_row["validation_config_hash"])
+                rows = self.conn.execute(
+                    _pending_query([*filters, "AND validation_tasks.validation_config_hash = ?"]),
+                    (*params, pinned_hash, batch_size),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(_pending_query(filters), (*params, batch_size)).fetchall()
             claims: list[ValidationClaim] = []
             for row in rows:
                 self.conn.execute(
@@ -1136,6 +1189,7 @@ class CampaignStore:
                             if row["selection_rank"] is not None
                             else None
                         ),
+                        attempt_count=int(row["attempt_count"]) + 1,
                     )
                 )
             self.conn.commit()
@@ -1143,6 +1197,29 @@ class CampaignStore:
         except Exception:
             self.conn.rollback()
             raise
+
+    def has_active_validation_lease(
+        self,
+        *,
+        validation_id: str,
+        worker_id: str | None = None,
+        expected_attempt_count: int | None = None,
+    ) -> bool:
+        row = self.conn.execute(
+            """
+            SELECT status, claim_worker_id, attempt_count
+            FROM validation_tasks
+            WHERE validation_id = ?
+            """,
+            (validation_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        return _lease_matches(
+            row,
+            worker_id=worker_id,
+            expected_attempt_count=expected_attempt_count,
+        )
 
     def heartbeat_validation_task(
         self,
@@ -1330,13 +1407,16 @@ class CampaignStore:
         attempt_id: int,
         error_message: str,
         exit_code: int | None = 1,
+        worker_id: str | None = None,
+        expected_attempt_count: int | None = None,
     ) -> str:
         now = _utc_now()
+        fenced = worker_id is not None or expected_attempt_count is not None
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             row = self.conn.execute(
                 """
-                SELECT attempt_count, max_attempts
+                SELECT status, claim_worker_id, attempt_count, max_attempts
                 FROM validation_tasks
                 WHERE validation_id = ?
                 """,
@@ -1344,24 +1424,29 @@ class CampaignStore:
             ).fetchone()
             if row is None:
                 raise LookupError(f"unknown validation task: {validation_id}")
+            if fenced and not _lease_matches(
+                row,
+                worker_id=worker_id,
+                expected_attempt_count=expected_attempt_count,
+            ):
+                raise ValidationLeaseLostError(
+                    _lease_lost_message(
+                        validation_id=validation_id,
+                        worker_id=worker_id,
+                        expected_attempt_count=expected_attempt_count,
+                    )
+                )
             next_status = (
                 "pending"
                 if int(row["attempt_count"]) < int(row["max_attempts"])
                 else "failed"
             )
-            self.conn.execute(
-                """
-                UPDATE attempts
-                SET status = 'failed',
-                    ended_at = ?,
-                    exit_code = ?,
-                    error_message = ?
-                WHERE attempt_id = ?
-                """,
-                (now, exit_code, error_message, attempt_id),
+            fence_sql, fence_params = _validation_lease_fence_clause(
+                worker_id=worker_id,
+                expected_attempt_count=expected_attempt_count,
             )
-            self.conn.execute(
-                """
+            updated = self.conn.execute(
+                f"""
                 UPDATE validation_tasks
                 SET status = ?,
                     claim_worker_id = NULL,
@@ -1373,6 +1458,7 @@ class CampaignStore:
                     completed_at = CASE WHEN ? = 'failed' THEN ? ELSE completed_at END,
                     error_message = CASE WHEN ? = 'failed' THEN ? ELSE NULL END
                 WHERE validation_id = ?
+                  {fence_sql}
                 """,
                 (
                     next_status,
@@ -1381,7 +1467,29 @@ class CampaignStore:
                     next_status,
                     error_message,
                     validation_id,
+                    *fence_params,
                 ),
+            )
+            if fenced and updated.rowcount != 1:
+                raise ValidationLeaseLostError(
+                    _lease_lost_message(
+                        validation_id=validation_id,
+                        worker_id=worker_id,
+                        expected_attempt_count=expected_attempt_count,
+                    )
+                )
+            attempt_fence = "AND status = 'running'" if fenced else ""
+            self.conn.execute(
+                f"""
+                UPDATE attempts
+                SET status = 'failed',
+                    ended_at = ?,
+                    exit_code = ?,
+                    error_message = ?
+                WHERE attempt_id = ?
+                  {attempt_fence}
+                """,
+                (now, exit_code, error_message, attempt_id),
             )
             self.conn.commit()
             return next_status
@@ -1395,12 +1503,19 @@ class CampaignStore:
         validation_id: str,
         error_message: str,
         attempt_id: int | None = None,
+        worker_id: str | None = None,
+        expected_attempt_count: int | None = None,
     ) -> None:
         now = _utc_now()
+        fenced = worker_id is not None or expected_attempt_count is not None
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            self.conn.execute(
-                """
+            fence_sql, fence_params = _validation_lease_fence_clause(
+                worker_id=worker_id,
+                expected_attempt_count=expected_attempt_count,
+            )
+            updated = self.conn.execute(
+                f"""
                 UPDATE validation_tasks
                 SET status = 'skipped',
                     claim_worker_id = NULL,
@@ -1412,18 +1527,29 @@ class CampaignStore:
                     completed_at = ?,
                     error_message = ?
                 WHERE validation_id = ?
+                  {fence_sql}
                 """,
-                (now, error_message, validation_id),
+                (now, error_message, validation_id, *fence_params),
             )
+            if fenced and updated.rowcount != 1:
+                raise ValidationLeaseLostError(
+                    _lease_lost_message(
+                        validation_id=validation_id,
+                        worker_id=worker_id,
+                        expected_attempt_count=expected_attempt_count,
+                    )
+                )
             if attempt_id is not None:
+                attempt_fence = "AND status = 'running'" if fenced else ""
                 self.conn.execute(
-                    """
+                    f"""
                     UPDATE attempts
                     SET status = 'completed',
                         ended_at = ?,
                         exit_code = 0,
                         error_message = ?
                     WHERE attempt_id = ?
+                      {attempt_fence}
                     """,
                     (now, error_message, attempt_id),
                 )
@@ -1465,9 +1591,11 @@ class CampaignStore:
                 ptm,
                 ranking_score,
                 hotspot_satisfaction,
+                pose_status,
+                rejection_reason,
                 created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(validation_id, structure_id) DO UPDATE SET
                 status = excluded.status,
                 structure_path = excluded.structure_path,
@@ -1476,7 +1604,9 @@ class CampaignStore:
                 scoped_ipsae = excluded.scoped_ipsae,
                 ptm = excluded.ptm,
                 ranking_score = excluded.ranking_score,
-                hotspot_satisfaction = excluded.hotspot_satisfaction
+                hotspot_satisfaction = excluded.hotspot_satisfaction,
+                pose_status = excluded.pose_status,
+                rejection_reason = excluded.rejection_reason
             """,
             (
                 validation_id,
@@ -1503,6 +1633,8 @@ class CampaignStore:
                     "hotspot_satisfaction",
                     "validation_hotspot_satisfaction",
                 ),
+                metrics.get("pose_status"),
+                _resolved_rejection_reason(metrics),
                 now,
             ),
         )
@@ -1534,6 +1666,8 @@ class CampaignStore:
                 ptm = ?,
                 ranking_score = ?,
                 hotspot_satisfaction = ?,
+                pose_status = ?,
+                rejection_reason = ?,
                 runtime_seconds = ?,
                 error_message = NULL
             WHERE validation_id = ?
@@ -1558,6 +1692,8 @@ class CampaignStore:
                     "hotspot_satisfaction",
                     "validation_hotspot_satisfaction",
                 ),
+                metrics.get("pose_status"),
+                _resolved_rejection_reason(metrics),
                 runtime_seconds,
                 validation_id,
             ),
@@ -1572,16 +1708,44 @@ class CampaignStore:
         output_structure_path: str,
         metrics: dict[str, Any],
         runtime_seconds: float | None = None,
+        worker_id: str | None = None,
+        expected_attempt_count: int | None = None,
     ) -> None:
         now = _utc_now()
+        fenced = worker_id is not None or expected_attempt_count is not None
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            if fenced:
+                row = self.conn.execute(
+                    """
+                    SELECT status, claim_worker_id, attempt_count
+                    FROM validation_tasks
+                    WHERE validation_id = ?
+                    """,
+                    (validation_id,),
+                ).fetchone()
+                if row is None or not _lease_matches(
+                    row,
+                    worker_id=worker_id,
+                    expected_attempt_count=expected_attempt_count,
+                ):
+                    raise ValidationLeaseLostError(
+                        _lease_lost_message(
+                            validation_id=validation_id,
+                            worker_id=worker_id,
+                            expected_attempt_count=expected_attempt_count,
+                        )
+                    )
             self._require_promoted_validation_structure(
                 validation_id=validation_id,
                 output_structure_path=output_structure_path,
             )
-            self.conn.execute(
-                """
+            fence_sql, fence_params = _validation_lease_fence_clause(
+                worker_id=worker_id,
+                expected_attempt_count=expected_attempt_count,
+            )
+            updated = self.conn.execute(
+                f"""
                 UPDATE validation_tasks
                 SET status = 'completed',
                     completed_at = ?,
@@ -1593,9 +1757,12 @@ class CampaignStore:
                     ptm = ?,
                     ranking_score = ?,
                     hotspot_satisfaction = ?,
+                    pose_status = ?,
+                    rejection_reason = ?,
                     runtime_seconds = ?,
                     error_message = NULL
                 WHERE validation_id = ?
+                  {fence_sql}
                 """,
                 (
                     now,
@@ -1617,18 +1784,31 @@ class CampaignStore:
                         "hotspot_satisfaction",
                         "validation_hotspot_satisfaction",
                     ),
+                    metrics.get("pose_status"),
+                    _resolved_rejection_reason(metrics),
                     runtime_seconds,
                     validation_id,
+                    *fence_params,
                 ),
             )
+            if fenced and updated.rowcount != 1:
+                raise ValidationLeaseLostError(
+                    _lease_lost_message(
+                        validation_id=validation_id,
+                        worker_id=worker_id,
+                        expected_attempt_count=expected_attempt_count,
+                    )
+                )
+            attempt_fence = "AND status = 'running'" if fenced else ""
             self.conn.execute(
-                """
+                f"""
                 UPDATE attempts
                 SET status = 'completed',
                     ended_at = ?,
                     exit_code = 0,
                     error_message = NULL
                 WHERE attempt_id = ?
+                  {attempt_fence}
                 """,
                 (now, attempt_id),
             )
@@ -1680,6 +1860,10 @@ class CampaignStore:
         sequence_path: str | None,
         binder_chain_id: str | None = None,
         design_metrics: dict[str, Any] | None = None,
+        trajectory_id: str | None = None,
+        parent_candidate_id: str | None = None,
+        harvest_source: str | None = None,
+        harvest_step: int | None = None,
     ) -> None:
         now = _utc_now()
         self.conn.execute(
@@ -1693,16 +1877,27 @@ class CampaignStore:
                 status,
                 sequence_path,
                 design_metrics_json,
+                trajectory_id,
+                parent_candidate_id,
+                harvest_source,
+                harvest_step,
                 started_at,
                 completed_at
             )
-            VALUES (?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 designed_sequence = excluded.designed_sequence,
                 binder_chain_id = excluded.binder_chain_id,
                 status = 'completed',
                 sequence_path = excluded.sequence_path,
                 design_metrics_json = excluded.design_metrics_json,
+                trajectory_id = COALESCE(excluded.trajectory_id, candidates.trajectory_id),
+                parent_candidate_id = COALESCE(
+                    excluded.parent_candidate_id,
+                    candidates.parent_candidate_id
+                ),
+                harvest_source = COALESCE(excluded.harvest_source, candidates.harvest_source),
+                harvest_step = COALESCE(excluded.harvest_step, candidates.harvest_step),
                 completed_at = excluded.completed_at,
                 error_message = NULL
             """,
@@ -1714,6 +1909,10 @@ class CampaignStore:
                 binder_chain_id,
                 sequence_path,
                 _json_text(design_metrics or {}),
+                trajectory_id,
+                parent_candidate_id,
+                harvest_source,
+                harvest_step,
                 now,
                 now,
             ),
@@ -1850,9 +2049,47 @@ def connect_database(
     conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    _ensure_wal_journal_mode(conn, busy_timeout_ms=busy_timeout_ms)
     return conn
+
+
+def _ensure_wal_journal_mode(
+    conn: sqlite3.Connection,
+    *,
+    busy_timeout_ms: int,
+) -> None:
+    deadline = time.monotonic() + max(0.1, busy_timeout_ms / 1000.0)
+    delay = 0.005
+    while True:
+        try:
+            mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is not None and str(mode_row[0]).lower() == "wal":
+                return
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(0.05, delay * 1.5)
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    statements: list[str] = []
+    buffer: list[str] = []
+    for line in sql.splitlines(keepends=True):
+        buffer.append(line)
+        candidate = "".join(buffer)
+        if sqlite3.complete_statement(candidate):
+            stripped = candidate.strip()
+            if stripped:
+                statements.append(stripped)
+            buffer.clear()
+    remainder = "".join(buffer).strip()
+    if remainder:
+        statements.append(remainder)
+    return statements
 
 
 def initialize_database(
@@ -1865,43 +2102,55 @@ def initialize_database(
     """Create the minimal campaign ledger and ensure the singleton campaign row."""
 
     conn = connect_database(db_path)
-    conn.executescript(_schema_sql())
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for statement in _split_sql_statements(_schema_sql_without_user_version()):
+            conn.execute(statement)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     _migrate_attempts_for_validation(conn)
     _migrate_validation_msa_job_candidates(conn)
-    conn.execute(
-        """
-        INSERT INTO campaign (
-            id,
-            schema_version,
-            config_hash,
-            resolved_config_json,
-            software_versions_json
+    _migrate_schema_v6(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """
+            INSERT INTO campaign (
+                id,
+                schema_version,
+                config_hash,
+                resolved_config_json,
+                software_versions_json
+            )
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (
+                SCHEMA_VERSION,
+                config_hash,
+                _json_text(resolved_config or {}),
+                _json_text(software_versions or {}),
+            ),
         )
-        VALUES (1, ?, ?, ?, ?)
-        ON CONFLICT(id) DO NOTHING
-        """,
-        (
-            SCHEMA_VERSION,
-            config_hash,
-            _json_text(resolved_config or {}),
-            _json_text(software_versions or {}),
-        ),
-    )
-    conn.execute(
-        """
-        UPDATE campaign
-        SET schema_version = ?
-        WHERE id = 1
-          AND schema_version < ?
-        """,
-        (SCHEMA_VERSION, SCHEMA_VERSION),
-    )
-    conn.commit()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return conn
 
 
 def _schema_sql() -> str:
     return resources.files("esmfold2_pipeline.db").joinpath("schema.sql").read_text()
+
+
+def _schema_sql_without_user_version() -> str:
+    return "".join(
+        line
+        for line in _schema_sql().splitlines(keepends=True)
+        if not line.strip().upper().startswith("PRAGMA USER_VERSION")
+    )
 
 
 def _migrate_attempts_for_validation(conn: sqlite3.Connection) -> None:
@@ -1919,9 +2168,15 @@ def _migrate_attempts_for_validation(conn: sqlite3.Connection) -> None:
         return
     sql = str(row["sql"] or "")
     if "'validation'" in sql and "validation_id" in sql:
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_attempts_validation ON attempts(validation_id)"
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_attempts_validation ON attempts(validation_id)"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         return
 
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -2015,6 +2270,7 @@ def _migrate_attempts_for_validation(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_attempts_validation ON attempts(validation_id)"
         )
+        conn.commit()
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
 
@@ -2041,18 +2297,24 @@ def _migrate_validation_msa_job_candidates(conn: sqlite3.Connection) -> None:
         )
     ]
     if pk_columns == ["candidate_id", "msa_job_id", "validation_config_hash"]:
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_validation_msa_job_candidates_job
-                ON validation_msa_job_candidates(msa_job_id)
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_validation_msa_job_candidates_candidate_hash
-                ON validation_msa_job_candidates(candidate_id, validation_config_hash)
-            """
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_validation_msa_job_candidates_job
+                    ON validation_msa_job_candidates(msa_job_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_validation_msa_job_candidates_candidate_hash
+                    ON validation_msa_job_candidates(candidate_id, validation_config_hash)
+                """
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         return
 
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -2103,8 +2365,116 @@ def _migrate_validation_msa_job_candidates(conn: sqlite3.Connection) -> None:
                 ON validation_msa_job_candidates(candidate_id, validation_config_hash)
             """
         )
+        conn.commit()
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+
+
+_SCHEMA_V6_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "candidates",
+        (
+            ("trajectory_id", "TEXT"),
+            ("parent_candidate_id", "TEXT"),
+            ("harvest_source", "TEXT"),
+            ("harvest_step", "INTEGER"),
+        ),
+    ),
+    ("critic_metrics", (("pose_status", "TEXT"), ("rejection_reason", "TEXT"))),
+    ("validation_tasks", (("pose_status", "TEXT"), ("rejection_reason", "TEXT"))),
+    ("validation_structures", (("pose_status", "TEXT"), ("rejection_reason", "TEXT"))),
+)
+
+
+def _migrate_schema_v6(conn: sqlite3.Connection) -> None:
+    """Apply idempotent additive schema v6 columns inside a serialized transaction."""
+
+    own_tx = not conn.in_transaction
+    if own_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        for table_name, columns in _SCHEMA_V6_COLUMNS:
+            _ensure_table_columns(conn, table_name, columns)
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'campaign'"
+        ).fetchone() is not None:
+            conn.execute(
+                "UPDATE campaign SET schema_version = ? WHERE id = 1 AND schema_version < ?",
+                (SCHEMA_VERSION, SCHEMA_VERSION),
+            )
+        if current_version < SCHEMA_VERSION:
+            conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
+        if own_tx:
+            conn.commit()
+    except Exception:
+        if own_tx:
+            conn.rollback()
+        raise
+
+
+def _ensure_table_columns(
+    conn: sqlite3.Connection,
+    table_name: str,
+    columns: tuple[tuple[str, str], ...],
+) -> None:
+    existing = {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table_name})")}
+    if not existing:
+        return
+    for col_name, col_ddl in columns:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
+
+
+def _validation_lease_fence_clause(
+    *, worker_id: str | None, expected_attempt_count: int | None
+) -> tuple[str, tuple[Any, ...]]:
+    if worker_id is None and expected_attempt_count is None:
+        return "", ()
+    clauses = ["AND status = 'running'"]
+    params: list[Any] = []
+    if worker_id is not None:
+        clauses.append("AND claim_worker_id = ?")
+        params.append(worker_id)
+    if expected_attempt_count is not None:
+        clauses.append("AND attempt_count = ?")
+        params.append(int(expected_attempt_count))
+    return " ".join(clauses), tuple(params)
+
+
+def _lease_matches(
+    row: sqlite3.Row, *, worker_id: str | None, expected_attempt_count: int | None
+) -> bool:
+    return (
+        row["status"] == "running"
+        and (worker_id is None or row["claim_worker_id"] == worker_id)
+        and (expected_attempt_count is None or int(row["attempt_count"]) == int(expected_attempt_count))
+    )
+
+
+def _lease_lost_message(
+    *, validation_id: str, worker_id: str | None, expected_attempt_count: int | None
+) -> str:
+    return (
+        f"lost validation lease for {validation_id} "
+        f"(worker_id={worker_id!r}, expected_attempt_count={expected_attempt_count!r})"
+    )
+
+
+_REJECTING_POSE_STATUSES = frozenset({"pose_mismatch", "clash", "unverified_pose", "failed"})
+
+
+def _resolved_rejection_reason(metrics: dict[str, Any]) -> str | None:
+    explicit = str(metrics.get("rejection_reason") or "").strip()
+    if explicit:
+        return explicit
+    pose_status = str(metrics.get("pose_status") or "").strip().lower()
+    keys = ("pose_reason", "fail_reason") if pose_status in _REJECTING_POSE_STATUSES else ("fail_reason",)
+    for key in keys:
+        text = str(metrics.get(key) or "").strip()
+        if text:
+            return text
+    return None
 
 
 def _first_metric(metrics: dict[str, Any], *keys: str) -> Any:

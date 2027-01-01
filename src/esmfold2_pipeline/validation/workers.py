@@ -14,6 +14,7 @@ import time
 from typing import Mapping, Sequence, TextIO
 
 from esmfold2_pipeline.db import CampaignStore, connect_database
+from esmfold2_pipeline.runtime.memory import detect_tpu_host, tpu_chip_isolation_env
 MIN_STALE_RECOVERY_SECONDS = 90.0
 STALE_RECOVERY_HEARTBEAT_MULTIPLIER = 3.0
 
@@ -312,27 +313,24 @@ def _should_cleanup_failed_worker_scratch(worker_args: Sequence[str]) -> bool:
 
 
 def _cleanup_failed_worker_scratch(root: Path, worker_id: str) -> None:
-    scratch_dir = (
-        root
-        / ".scratch"
-        / "protenix_validation"
-        / _safe_identifier(worker_id, max_len=80)
-    )
-    shutil.rmtree(scratch_dir, ignore_errors=True)
-    current = scratch_dir.parent
+    worker_slug = _safe_identifier(worker_id, max_len=80)
     stop = root.resolve()
-    while True:
-        try:
-            resolved = current.resolve()
-        except FileNotFoundError:
-            resolved = current
-        if resolved == stop:
-            break
-        try:
-            current.rmdir()
-        except OSError:
-            break
-        current = current.parent
+    for scratch_name in ("mol1_validation", "protenix_validation"):
+        scratch_dir = root / ".scratch" / scratch_name / worker_slug
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+        current = scratch_dir.parent
+        while True:
+            try:
+                resolved = current.resolve()
+            except FileNotFoundError:
+                resolved = current
+            if resolved == stop:
+                break
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent
 
 
 def _safe_identifier(value: str, *, max_len: int) -> str:
@@ -355,7 +353,17 @@ def _worker_env(
 ) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    env["CUDA_VISIBLE_DEVICES"] = gpu_id
+    probe_env = {**env, **(extra_env or {})}
+    if detect_tpu_host(env=probe_env):
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        chip_token = str(gpu_id).strip()
+        if not chip_token.isdigit():
+            raise ValueError(
+                f"TPU chip id must be a non-negative integer; got {gpu_id!r}"
+            )
+        env.update(tpu_chip_isolation_env(int(chip_token)))
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = gpu_id
     if extra_env:
         env.update(extra_env)
     return env

@@ -30,6 +30,11 @@ from esmfold2_pipeline.validation.msa import (
     target_msa_cache_dir,
     vhh_template_group_cache_dir,
 )
+from esmfold2_pipeline.validation.planning import (
+    DEFAULT_VALIDATE_MODEL,
+    PROTENIX_VALIDATE_MODEL,
+    is_mol1_model,
+)
 from esmfold2_pipeline.validation.target_sequences import effective_target_sequences
 
 DEFAULT_MSA_MAX_REQUESTS_PER_MINUTE = 5.0
@@ -87,6 +92,7 @@ def enqueue_msa_prefetch_for_candidate(
     critic_metrics: dict[str, Any] | None = None,
     validation_config_hash: str | None = None,
     validation_config_override: dict[str, Any] | None = None,
+    model_name: str | None = None,
     log: Callable[[str], None] | None = None,
 ) -> MsaPrefetchEnqueueResult:
     root = Path(campaign_dir)
@@ -102,6 +108,7 @@ def enqueue_msa_prefetch_for_candidate(
             critic_metrics=critic_metrics,
             validation_config_hash=validation_config_hash,
             validation_config_override=validation_config_override,
+            model_name=model_name,
             log=log,
         )
     finally:
@@ -115,6 +122,7 @@ def plan_msa_prefetch(
     *,
     validation_config_hash: str | None = None,
     validation_config_override: dict[str, Any] | None = None,
+    model_name: str | None = None,
     log: Callable[[str], None] | None = None,
 ) -> MsaPrefetchPlanResult:
     root = Path(campaign_dir)
@@ -146,6 +154,7 @@ def plan_msa_prefetch(
                 critic_metrics=metrics,
                 validation_config_hash=validation_config_hash,
                 validation_config_override=validation_config_override,
+                model_name=model_name,
                 log=log,
             )
             queued += result.queued_jobs
@@ -252,6 +261,7 @@ def _enqueue_for_candidate(
     critic_metrics: dict[str, Any] | None,
     validation_config_hash: str | None,
     validation_config_override: dict[str, Any] | None,
+    model_name: str | None = None,
     log: Callable[[str], None] | None,
 ) -> MsaPrefetchEnqueueResult:
     row = store.conn.execute(
@@ -274,12 +284,22 @@ def _enqueue_for_candidate(
 
     resolved_config = _resolved_config(store)
     validation = validation_config_override or _validation_config(resolved_config)
+    effective_model = _effective_validation_model(validation, model_name=model_name)
     if not validation:
         return MsaPrefetchEnqueueResult(
             queued_jobs=0,
             existing_jobs=0,
             skipped=True,
             decisions=("no validation config; no MSA prefetch configured",),
+        )
+    if not _protenix_evaluator_enabled(validation, model_name=model_name):
+        return _skip(
+            candidate_id,
+            (
+                f"Mol-1 validator ({effective_model}) manages cached target-only MSAs "
+                "directly and uses single-sequence binder A3Ms; no Protenix MSA prefetch queued"
+            ),
+            log,
         )
 
     metrics = critic_metrics or _json_dict(row["metrics_json"])
@@ -758,6 +778,50 @@ def _skip(
         skipped=True,
         decisions=(reason,),
     )
+
+
+def _effective_validation_model(
+    validation: dict[str, Any],
+    *,
+    model_name: str | None = None,
+) -> str | None:
+    if model_name is not None and str(model_name).strip():
+        return str(model_name).strip()
+    explicit = _first_str(validation, "model_name", "model", "validate_model", "validator")
+    if explicit is not None:
+        return explicit
+    protenix_raw = validation.get("protenix")
+    protenix_map = protenix_raw if isinstance(protenix_raw, dict) else {}
+    if (
+        isinstance(protenix_raw, dict)
+        and bool(protenix_map)
+        and validation.get("mol1") is None
+        and "enabled" not in protenix_map
+        and validation.get("additional_models") is None
+    ):
+        return PROTENIX_VALIDATE_MODEL
+    return DEFAULT_VALIDATE_MODEL
+
+
+def _protenix_evaluator_enabled(
+    validation: dict[str, Any],
+    *,
+    model_name: str | None = None,
+) -> bool:
+    if model_name is not None and str(model_name).strip():
+        return not is_mol1_model(str(model_name).strip())
+    primary = _effective_validation_model(validation)
+    if primary is not None and not is_mol1_model(primary):
+        return True
+    protenix_raw = validation.get("protenix")
+    if isinstance(protenix_raw, dict) and _coerce_bool(protenix_raw.get("enabled")):
+        return True
+    additional = validation.get("additional_models")
+    if isinstance(additional, (list, tuple)):
+        for item in additional:
+            if isinstance(item, str) and item.strip() and not is_mol1_model(item):
+                return True
+    return False
 
 
 def _validation_config(resolved_config: dict[str, Any]) -> dict[str, Any]:

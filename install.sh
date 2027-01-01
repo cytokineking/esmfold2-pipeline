@@ -16,6 +16,21 @@ Options:
   --preload-models LIST    Comma/space separated model aliases to download.
                            Default: cutoff2025,fast-cutoff2025
   --skip-model-preload     Do not pre-download model checkpoints.
+  --ariax-formers-source SPEC
+                           pip spec or local checkout for ariax-formers.
+                           Default: git+https://github.com/cytokineking/ariax-formers.git.
+  --no-ariax-formers       Skip ariax-formers install (falls back to stock /
+                           cuEquivariance kernels).
+  --no-mol1                Skip default Mol-1 validator install (cf-af3 + weights).
+  --mol1-weights-dir DIR   Mol-1 weights directory. Default: $HOME/.cache/localfold
+  --skip-mol1-weights      Build cf-af3 without downloading mol1.int8.bin.zst.
+  --mol1-ref REF           Override pinned upstream commit/tag for scripts/install_mol1.sh.
+  --mol1-expected-sha256 SHA256
+                           Expected SHA-256 for mol1.int8.bin.zst.
+  --mol1-archs LIST        CUDA SM arch list for GPU-less Mol-1 builds (e.g. "80 89 90 120").
+  --with-protenix          Install optional Protenix V2 validator and its
+                           separate venv/checkpoint/HMMER numbering deps.
+  --no-protenix            Skip Protenix install (default; accepted for compatibility).
   --protenix-source SPEC   pip spec or local checkout for Protenix.
                            Default: cytokineking/Protenix template-capable fork.
   --protenix-env DIR       Separate Protenix virtualenv. Default: PREFIX/protenix-venv
@@ -33,8 +48,8 @@ Options:
                            Export the checkpoint directory without downloading weights.
   --no-accelerators        Skip ESMFold2 accelerator packages
                            (xformers and cuEquivariance).
+  --with-hmmer             Install/check system HMMER even without --with-protenix.
   --no-hmmer               Skip system HMMER install/check for VHH MSA validation.
-  --no-protenix            Skip Protenix package install and Protenix checks.
   --no-check               Skip the final environment check.
   -h, --help               Show this help.
 
@@ -45,6 +60,17 @@ Environment overrides:
   ESMFOLD2_TRANSFORMERS_SOURCE
   ESMFOLD2_PYTHON_VERSION
   ESMFOLD2_PRELOAD_MODELS
+  ESMFOLD2_INSTALL_ARIAX_FORMERS=0
+  ESMFOLD2_ARIAX_FORMERS_SOURCE
+  ESMFOLD2_INSTALL_MOL1=0
+  ESMFOLD2_MOL1_WEIGHTS_DIR
+  ESMFOLD2_FETCH_MOL1_WEIGHTS=0
+  ESMFOLD2_MOL1_REF
+  ESMFOLD2_MOL1_EXPECTED_SHA256
+  ESMFOLD2_MOL1_CUDA_ARCHS
+  ESMFOLD2_TOOLS_DIR
+  LOCALFOLD_WEIGHTS_DIR
+  ESMFOLD2_INSTALL_PROTENIX=1
   ESMFOLD2_PROTENIX_SOURCE
   ESMFOLD2_PROTENIX_ENV
   ESMFOLD2_PROTENIX_CHECKPOINT_DIR
@@ -58,8 +84,7 @@ Environment overrides:
   ESMFOLD2_ACCELERATOR_SPECS
   ESMFOLD2_PROTENIX_ACCELERATOR_SPECS
   ESMFOLD2_CUEQUIVARIANCE_VERSION
-  ESMFOLD2_INSTALL_HMMER=0
-  ESMFOLD2_INSTALL_PROTENIX=0
+  ESMFOLD2_INSTALL_HMMER=0|1
 EOF
 }
 
@@ -80,6 +105,15 @@ DEFAULT_TRANSFORMERS_SOURCE="git+https://github.com/EvolutionaryScale/transforme
 TRANSFORMERS_SOURCE="${ESMFOLD2_TRANSFORMERS_SOURCE:-$DEFAULT_TRANSFORMERS_SOURCE}"
 PYTHON_VERSION="${ESMFOLD2_PYTHON_VERSION:-3.12}"
 PRELOAD_MODELS_RAW="${ESMFOLD2_PRELOAD_MODELS:-cutoff2025,fast-cutoff2025}"
+INSTALL_ARIAX_FORMERS="${ESMFOLD2_INSTALL_ARIAX_FORMERS:-1}"
+DEFAULT_ARIAX_FORMERS_SOURCE="git+https://github.com/cytokineking/ariax-formers.git"
+ARIAX_FORMERS_SOURCE="${ESMFOLD2_ARIAX_FORMERS_SOURCE:-$DEFAULT_ARIAX_FORMERS_SOURCE}"
+INSTALL_MOL1="${ESMFOLD2_INSTALL_MOL1:-1}"
+MOL1_WEIGHTS_DIR="${ESMFOLD2_MOL1_WEIGHTS_DIR:-${LOCALFOLD_WEIGHTS_DIR:-}}"
+MOL1_REF="${ESMFOLD2_MOL1_REF:-}"
+MOL1_EXPECTED_SHA256="${ESMFOLD2_MOL1_EXPECTED_SHA256:-}"
+MOL1_CUDA_ARCHS="${ESMFOLD2_MOL1_CUDA_ARCHS:-}"
+FETCH_MOL1_WEIGHTS="${ESMFOLD2_FETCH_MOL1_WEIGHTS:-1}"
 DEFAULT_PROTENIX_SOURCE="git+https://github.com/cytokineking/Protenix.git@bce9578697fa4d19154f2dceec996ea272f76b7f"
 PROTENIX_SOURCE="${ESMFOLD2_PROTENIX_SOURCE:-$DEFAULT_PROTENIX_SOURCE}"
 PROTENIX_ENV="${ESMFOLD2_PROTENIX_ENV:-}"
@@ -102,10 +136,10 @@ DEFAULT_CUEQUIVARIANCE_SPECS="cuequivariance==${CUEQUIVARIANCE_VERSION},cuequiva
 ACCELERATOR_SPECS_RAW="${ESMFOLD2_ACCELERATOR_SPECS:-xformers,${DEFAULT_CUEQUIVARIANCE_SPECS}}"
 PROTENIX_ACCELERATOR_SPECS_RAW="${ESMFOLD2_PROTENIX_ACCELERATOR_SPECS:-${DEFAULT_CUEQUIVARIANCE_SPECS}}"
 INSTALL_ACCELERATORS="${ESMFOLD2_INSTALL_ACCELERATORS:-1}"
-INSTALL_HMMER="${ESMFOLD2_INSTALL_HMMER:-1}"
+INSTALL_HMMER="${ESMFOLD2_INSTALL_HMMER:-}"
 PRELOAD_MODELS=1
 RUN_CHECK=1
-INSTALL_PROTENIX="${ESMFOLD2_INSTALL_PROTENIX:-1}"
+INSTALL_PROTENIX="${ESMFOLD2_INSTALL_PROTENIX:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -131,6 +165,46 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-model-preload)
       PRELOAD_MODELS=0
+      shift
+      ;;
+    --ariax-formers-source)
+      ARIAX_FORMERS_SOURCE="${2:-}"
+      shift 2
+      ;;
+    --no-ariax-formers)
+      INSTALL_ARIAX_FORMERS=0
+      shift
+      ;;
+    --no-mol1)
+      INSTALL_MOL1=0
+      shift
+      ;;
+    --mol1-weights-dir)
+      MOL1_WEIGHTS_DIR="${2:-}"
+      shift 2
+      ;;
+    --skip-mol1-weights|--no-mol1-weights)
+      FETCH_MOL1_WEIGHTS=0
+      shift
+      ;;
+    --mol1-ref)
+      MOL1_REF="${2:-}"
+      shift 2
+      ;;
+    --mol1-expected-sha256)
+      MOL1_EXPECTED_SHA256="${2:-}"
+      shift 2
+      ;;
+    --mol1-archs)
+      MOL1_CUDA_ARCHS="${2:-}"
+      shift 2
+      ;;
+    --with-protenix)
+      INSTALL_PROTENIX=1
+      shift
+      ;;
+    --no-protenix)
+      INSTALL_PROTENIX=0
       shift
       ;;
     --protenix-source)
@@ -165,12 +239,12 @@ while [[ $# -gt 0 ]]; do
       INSTALL_ACCELERATORS=0
       shift
       ;;
-    --no-hmmer)
-      INSTALL_HMMER=0
+    --with-hmmer)
+      INSTALL_HMMER=1
       shift
       ;;
-    --no-protenix)
-      INSTALL_PROTENIX=0
+    --no-hmmer)
+      INSTALL_HMMER=0
       shift
       ;;
     --no-check)
@@ -187,11 +261,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Mol-1 does not require system HMMER / abnumber / anarcii; default HMMER to follow Protenix.
+if [[ -z "$INSTALL_HMMER" ]]; then
+  INSTALL_HMMER="$INSTALL_PROTENIX"
+fi
+
 [[ -n "$PREFIX" ]] || die "--prefix must not be empty"
 [[ -n "$PYTHON_VERSION" ]] || die "--python must not be empty"
 [[ -n "$ESM_SOURCE" ]] || die "--esm-repo must not be empty"
 if [[ "$PRELOAD_MODELS" -eq 1 && -z "$PRELOAD_MODELS_RAW" ]]; then
   die "--preload-models must not be empty unless --skip-model-preload is set"
+fi
+if [[ "$INSTALL_ARIAX_FORMERS" -eq 1 && -z "$ARIAX_FORMERS_SOURCE" ]]; then
+  die "--ariax-formers-source must not be empty unless --no-ariax-formers is set"
 fi
 if [[ "$INSTALL_PROTENIX" -eq 1 && -z "$PROTENIX_SOURCE" ]]; then
   die "--protenix-source must not be empty unless --no-protenix is set"
@@ -391,6 +473,7 @@ PREFIX="$(cd "$PREFIX" && pwd)"
 install_uv_if_needed
 
 PIPELINE_DIR="$(require_pipeline_checkout_dir)"
+SCRIPT_DIR="$PIPELINE_DIR"
 log "using pipeline checkout at $PIPELINE_DIR"
 
 if [[ -d "$ESM_SOURCE" ]]; then
@@ -438,11 +521,66 @@ else
   log "skipping ESMFold2 accelerator packages (--no-accelerators)"
 fi
 
+if [[ "$INSTALL_ARIAX_FORMERS" -eq 1 ]]; then
+  if [[ -d "$ARIAX_FORMERS_SOURCE" ]]; then
+    ARIAX_FORMERS_DIR="$(cd "$ARIAX_FORMERS_SOURCE" && pwd)"
+    log "installing ariax-formers from local checkout: $ARIAX_FORMERS_DIR"
+    uv pip install -e "$ARIAX_FORMERS_DIR" "${TORCH_RESOLUTION_ARGS[@]}"
+  else
+    log "installing ariax-formers: $ARIAX_FORMERS_SOURCE"
+    uv pip install --upgrade "$ARIAX_FORMERS_SOURCE" "${TORCH_RESOLUTION_ARGS[@]}"
+  fi
+else
+  log "skipping ariax-formers install (--no-ariax-formers); stock/cuEquivariance fallback active"
+fi
+
 # Keep a final exact pin after packages which declare a broad Torch range.
 # uv's backend selector applies the PyTorch index only to Torch-family packages;
 # ordinary packages continue to resolve from PyPI without cross-index shadowing.
 log "installing pipeline ${TORCH_BACKEND} Torch runtime: $PIPELINE_TORCH_SPEC"
 uv pip install --upgrade "$PIPELINE_TORCH_SPEC" "${TORCH_RESOLUTION_ARGS[@]}"
+
+MOL1_BIN=""
+MOL1_EFFECTIVE_WEIGHTS_DIR=""
+if [[ "$INSTALL_MOL1" -eq 1 ]]; then
+  TOOLS_DIR="${ESMFOLD2_TOOLS_DIR:-$PIPELINE_DIR/.esmfold2-tools}"
+  MOL1_BIN="$TOOLS_DIR/cf-af3"
+  if [[ -n "$MOL1_WEIGHTS_DIR" ]]; then
+    mkdir -p "$MOL1_WEIGHTS_DIR"
+    MOL1_EFFECTIVE_WEIGHTS_DIR="$(cd "$MOL1_WEIGHTS_DIR" && pwd)"
+  else
+    MOL1_EFFECTIVE_WEIGHTS_DIR="$HOME/.cache/localfold"
+  fi
+  mol1_args=()
+  if [[ -n "$MOL1_WEIGHTS_DIR" ]]; then
+    mol1_args+=("--weights-dir=$MOL1_EFFECTIVE_WEIGHTS_DIR")
+  fi
+  if [[ "$FETCH_MOL1_WEIGHTS" -ne 1 ]]; then
+    mol1_args+=(--no-fetch-weights)
+  fi
+  if [[ -n "$MOL1_REF" ]]; then
+    mol1_args+=("--ref=$MOL1_REF")
+  fi
+  if [[ -n "$MOL1_EXPECTED_SHA256" ]]; then
+    mol1_args+=("--expected-sha256=$MOL1_EXPECTED_SHA256")
+  fi
+  if [[ -n "$MOL1_CUDA_ARCHS" ]]; then
+    mol1_args+=("--archs=$MOL1_CUDA_ARCHS")
+  fi
+  if [[ "$FETCH_MOL1_WEIGHTS" -eq 1 ]]; then
+    log "installing default Mol-1 validator (cf-af3 + weights)"
+  else
+    log "installing default Mol-1 validator (cf-af3 only; weights skipped via --skip-mol1-weights)"
+  fi
+  ESMFOLD2_TOOLS_DIR="$TOOLS_DIR" \
+    bash "$SCRIPT_DIR/scripts/install_mol1.sh" "${mol1_args[@]}"
+else
+  log "skipping Mol-1 validator install (--no-mol1)"
+fi
+
+if [[ "$INSTALL_HMMER" -eq 1 && "$INSTALL_PROTENIX" -ne 1 ]]; then
+  install_hmmer_if_needed
+fi
 
 if [[ "$INSTALL_PROTENIX" -eq 1 ]]; then
   install_hmmer_if_needed
@@ -538,7 +676,7 @@ PY
   log "checking Protenix dependency integrity"
   uv pip check --python "$PROTENIX_PYTHON"
 else
-  log "skipping Protenix install (--no-protenix)"
+  log "skipping optional Protenix install (pass --with-protenix to enable)"
 fi
 
 log "checking pipeline dependency integrity"
@@ -562,6 +700,12 @@ export ESM_REPO="$ESM_DIR"
 export ESMFOLD2_PIPELINE_DIR="$PIPELINE_DIR"
 export PATH="$HOME/.local/bin:\$PATH"
 EOF
+if [[ "$INSTALL_MOL1" -eq 1 ]]; then
+  cat >> "$ENV_FILE" <<EOF
+export CF_AF3_BIN="$MOL1_BIN"
+export LOCALFOLD_WEIGHTS_DIR="$MOL1_EFFECTIVE_WEIGHTS_DIR"
+EOF
+fi
 if [[ "$INSTALL_PROTENIX" -eq 1 ]]; then
   cat >> "$ENV_FILE" <<EOF
 export PROTENIX_PYTHON="$PROTENIX_PYTHON"
@@ -577,6 +721,18 @@ if [[ "$RUN_CHECK" -eq 1 ]]; then
   check_args=(check-env --esm-repo "$ESM_DIR")
   log "running environment check"
   uv run esmfold2-pipeline "${check_args[@]}"
+  if [[ "$INSTALL_MOL1" -eq 1 ]]; then
+    export CF_AF3_BIN="$MOL1_BIN"
+    export LOCALFOLD_WEIGHTS_DIR="$MOL1_EFFECTIVE_WEIGHTS_DIR"
+    if [[ "$FETCH_MOL1_WEIGHTS" -eq 1 ]]; then
+      log "running Mol-1 environment check"
+      uv run esmfold2-pipeline check-mol1
+    else
+      log "skipping Mol-1 weight verification (--skip-mol1-weights); verifying cf-af3 executable"
+      [[ -x "$CF_AF3_BIN" ]] || die "Mol-1 executable is missing or not executable: $CF_AF3_BIN"
+      "$CF_AF3_BIN" --help >/dev/null || die "Mol-1 executable failed --help check: $CF_AF3_BIN"
+    fi
+  fi
   if [[ "$INSTALL_PROTENIX" -eq 1 ]]; then
     protenix_check_args=(check-protenix --protenix-python "$PROTENIX_PYTHON")
     if [[ -n "$PROTENIX_CHECKPOINT_DIR" ]]; then
@@ -599,6 +755,10 @@ if [[ "$PRELOAD_MODELS" -eq 1 ]]; then
   done < <(split_model_list "$PRELOAD_MODELS_RAW")
 fi
 
+NEXT_MOL1_CHECK=""
+if [[ "$INSTALL_MOL1" -eq 1 ]]; then
+  NEXT_MOL1_CHECK='  uv run esmfold2-pipeline check-mol1'
+fi
 NEXT_PROTENIX_CHECK=""
 if [[ "$INSTALL_PROTENIX" -eq 1 ]]; then
   NEXT_PROTENIX_CHECK='  uv run esmfold2-pipeline check-protenix'
@@ -608,10 +768,12 @@ cat <<EOF
 
 Install complete.
 
-Pipeline: $PIPELINE_DIR
-ESM:      $ESM_DIR
-Env file: $ENV_FILE
-Protenix: $([[ "$INSTALL_PROTENIX" -eq 1 ]] && printf '%s' "$PROTENIX_SOURCE" || printf 'skipped')
+Pipeline:      $PIPELINE_DIR
+ESM:           $ESM_DIR
+Env file:      $ENV_FILE
+ariax-formers: $([[ "$INSTALL_ARIAX_FORMERS" -eq 1 ]] && printf '%s' "$ARIAX_FORMERS_SOURCE" || printf 'skipped')
+Mol-1:         $([[ "$INSTALL_MOL1" -eq 1 ]] && printf '%s (weights: %s)' "$MOL1_BIN" "$MOL1_EFFECTIVE_WEIGHTS_DIR" || printf 'skipped')
+Protenix:      $([[ "$INSTALL_PROTENIX" -eq 1 ]] && printf '%s' "$PROTENIX_SOURCE" || printf 'skipped (optional; rerun with --with-protenix to install)')
 $([[ "$INSTALL_PROTENIX" -eq 1 ]] && printf 'Protenix Python: %s\n' "$PROTENIX_PYTHON" || true)
 $([[ "$INSTALL_PROTENIX" -eq 1 ]] && printf 'Protenix checkpoint dir: %s\n' "$PROTENIX_CHECKPOINT_DIR" || true)
 
@@ -619,5 +781,6 @@ Next:
   cd "$PIPELINE_DIR"
   source "$ENV_FILE"
   uv run esmfold2-pipeline check-env --esm-repo "\$ESM_REPO"
+$NEXT_MOL1_CHECK
 $NEXT_PROTENIX_CHECK
 EOF

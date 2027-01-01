@@ -28,7 +28,9 @@ from esmfold2_pipeline.validation.msa import (
     msa_context_hash,
 )
 
-DEFAULT_VALIDATE_MODEL = "protenix-v2"
+MOL1_VALIDATE_MODEL = "mol-1"
+PROTENIX_VALIDATE_MODEL = "protenix-v2"
+DEFAULT_VALIDATE_MODEL = MOL1_VALIDATE_MODEL
 DEFAULT_VALIDATION_SEEDS = (101,)
 DEFAULT_VALIDATION_N_SAMPLE = 1
 DEFAULT_VALIDATION_N_STEP = 200
@@ -36,10 +38,28 @@ DEFAULT_VALIDATION_N_CYCLE = 10
 DEFAULT_VALIDATION_TOKEN_LIMIT = 2560
 DEFAULT_IPSAE_PAE_CUTOFF = 15.0
 DEFAULT_IPSAE_DIST_CUTOFF = 15.0
+DEFAULT_MOL1_SAMPLES = 5
+DEFAULT_MOL1_RECYCLES = 19
+DEFAULT_MOL1_STEPS = 200
+DEFAULT_MOL1_BATCH_SIZE = 4
+DEFAULT_MAX_IB_RMSD = 2.5
+DEFAULT_MAX_EPITOPE_RMSD = 2.5
+DEFAULT_MIN_FNAT = 0.50
 VALIDATION_CONFIG_SCHEMA = "protenix_validation_v2"
+MOL1_VALIDATION_CONFIG_SCHEMA = "mol1_validation_v1"
 UNSUPPORTED_PROTENIX_SCAFFOLDS = frozenset({"scfv", "sc_fv"})
 TemplateMode = Literal["auto", "true", "false"]
 TEMPLATE_MODES = frozenset({"auto", "true", "false"})
+
+
+def is_mol1_model(model_name: str) -> bool:
+    normalized = str(model_name or "").strip().lower()
+    return normalized in {"mol-1", "mol1"} or normalized.startswith("mol-1-")
+
+
+def is_protenix_model(model_name: str) -> bool:
+    normalized = str(model_name or "").strip().lower()
+    return normalized.startswith("protenix")
 
 
 @dataclass(frozen=True)
@@ -74,6 +94,19 @@ class ValidationPlanConfig:
     ipsae_pae_cutoff: float = DEFAULT_IPSAE_PAE_CUTOFF
     ipsae_dist_cutoff: float = DEFAULT_IPSAE_DIST_CUTOFF
     max_attempts: int = 3
+    cf_af3_binary: Path | None = None
+    mol1_weights_dir: Path | None = None
+    mol1_samples: int = DEFAULT_MOL1_SAMPLES
+    mol1_recycles: int = DEFAULT_MOL1_RECYCLES
+    mol1_steps: int = DEFAULT_MOL1_STEPS
+    mol1_no_fp8: bool = False
+    pose_gate_enabled: bool = True
+    max_ib_rmsd: float = DEFAULT_MAX_IB_RMSD
+    max_epitope_rmsd: float = DEFAULT_MAX_EPITOPE_RMSD
+    min_fnat: float = DEFAULT_MIN_FNAT
+    mol1_batch_size: int = DEFAULT_MOL1_BATCH_SIZE
+    mol1_memory_gb: int | None = None
+    require_complete_samples: bool = True
 
     def __post_init__(self) -> None:
         if not self.model_name:
@@ -116,6 +149,22 @@ class ValidationPlanConfig:
             raise ValueError(
                 "require_hotspot_contact must be one of: auto, always, never"
             )
+        if self.mol1_samples <= 0:
+            raise ValueError("mol1_samples must be positive")
+        if self.mol1_recycles < 0:
+            raise ValueError("mol1_recycles must be non-negative")
+        if self.mol1_steps <= 0:
+            raise ValueError("mol1_steps must be positive")
+        if self.max_ib_rmsd <= 0:
+            raise ValueError("max_ib_rmsd must be positive")
+        if self.max_epitope_rmsd <= 0:
+            raise ValueError("max_epitope_rmsd must be positive")
+        if not (0.0 <= self.min_fnat <= 1.0):
+            raise ValueError("min_fnat must be within [0, 1]")
+        if self.mol1_batch_size <= 0:
+            raise ValueError("mol1_batch_size must be positive")
+        if self.mol1_memory_gb is not None and self.mol1_memory_gb <= 0:
+            raise ValueError("mol1_memory_gb must be positive when provided")
 
     def msa_config(self) -> ProtenixMsaConfig:
         return ProtenixMsaConfig(
@@ -136,6 +185,75 @@ class ValidationPlanConfig:
 
     def validation_config_payload(self) -> dict[str, Any]:
         msa_config = self.msa_config()
+        if is_mol1_model(self.model_name):
+            from esmfold2_pipeline.validation.mol1 import (
+                _find_weights_file,
+                resolve_cf_af3_binary,
+                resolve_mol1_weights_dir,
+            )
+
+            effective_binary = resolve_cf_af3_binary(self.cf_af3_binary)
+            effective_weights_dir = resolve_mol1_weights_dir(self.mol1_weights_dir)
+            effective_weights_file = _find_weights_file(effective_weights_dir)
+            return {
+                "schema": MOL1_VALIDATION_CONFIG_SCHEMA,
+                "scope": "binder_target",
+                "model": {
+                    "name": self.model_name,
+                    "cf_af3_binary": _path_context(
+                        effective_binary or self.cf_af3_binary
+                    ),
+                    "weights_dir": _path_context(
+                        effective_weights_dir,
+                        include_directory_files=True,
+                    ),
+                    "weights_file": _path_context(effective_weights_file),
+                },
+                "runtime": {
+                    "seeds": list(self.seeds),
+                    "samples": self.mol1_samples,
+                    "recycles": self.mol1_recycles,
+                    "steps": self.mol1_steps,
+                    "no_fp8": self.mol1_no_fp8,
+                    "batch_size": self.mol1_batch_size,
+                    "memory_gb": self.mol1_memory_gb,
+                    "require_complete_samples": self.require_complete_samples,
+                },
+                "msa": {
+                    "context_hash": msa_context_hash(msa_config),
+                    "use_msa": self.use_msa,
+                    "target_mode": self.target_msa_mode,
+                    "server_url": _normalized_server_url(self.msa_server_url),
+                    "target_msa_dir": _path_context(
+                        self.target_msa_dir,
+                        include_directory_files=True,
+                    ),
+                    "target_msa_map_csv": _path_context(self.target_msa_map_csv),
+                    "cache_root": _path_context(self.msa_cache_root),
+                },
+                "template": {
+                    "use_template": self.use_template,
+                },
+                "pose_gate": {
+                    "enabled": self.pose_gate_enabled,
+                    "max_ib_rmsd": self.max_ib_rmsd,
+                    "max_epitope_rmsd": self.max_epitope_rmsd,
+                    "min_fnat": self.min_fnat,
+                },
+                "filters": {
+                    "min_esm_iptm": self.min_esm_iptm,
+                    "min_validation_iptm": self.min_validation_iptm,
+                    "min_validation_ipsae": self.min_validation_ipsae,
+                    "require_hotspot_contact": self.require_hotspot_contact,
+                    "validation_hotspot_cutoff_angstrom": (
+                        self.validation_hotspot_cutoff_angstrom
+                    ),
+                },
+                "ipsae": {
+                    "pae_cutoff": self.ipsae_pae_cutoff,
+                    "dist_cutoff": self.ipsae_dist_cutoff,
+                },
+            }
         runtime_command = (
             self.protenix_command
             if self.protenix_command is not None
@@ -346,8 +464,7 @@ def _requests_unsupported_scfv_binder_msa(config: ValidationPlanConfig) -> bool:
 
 
 def _is_protenix_model(model_name: str) -> bool:
-    normalized = model_name.strip().lower()
-    return normalized == DEFAULT_VALIDATE_MODEL or normalized.startswith("protenix-")
+    return is_protenix_model(model_name)
 
 
 def _scaffold_key(row: dict[str, Any]) -> str:

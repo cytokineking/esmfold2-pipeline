@@ -59,6 +59,32 @@ DEFAULT_ANALYSIS_RANKING_MODE = "auto"
 DEFAULT_ANALYSIS_MAX_BINDER_RMSD_ANGSTROM = 2.5
 DEFAULT_ANALYSIS_RMSD_WEIGHT = 0.10
 ANALYSIS_RANKING_MODES = {"auto", "consensus"}
+KERNEL_BACKEND_ALIASES = {
+    "auto": "auto",
+    "ariax_formers": "ariax",
+    "ariax": "ariax",
+    "cuequivariance": "cuequivariance",
+    "stock": "stock",
+}
+DEFAULT_KERNEL_BACKEND = "ariax"
+EARLY_EXIT_MODES = {"off", "shadow", "safe", "balanced"}
+MOL1_VALIDATE_MODEL = "mol-1"
+PROTENIX_VALIDATE_MODEL = "protenix-v2"
+DEFAULT_VALIDATE_MODEL = MOL1_VALIDATE_MODEL
+DEFAULT_MOL1_SEEDS = (101,)
+DEFAULT_MOL1_SAMPLES = 5
+DEFAULT_MOL1_RECYCLES = 19
+DEFAULT_MOL1_STEPS = 200
+DEFAULT_MOL1_TIMEOUT_SECONDS = 900
+DEFAULT_MOL1_BATCH_SIZE = 4
+DEFAULT_MAX_IB_RMSD = 2.5
+DEFAULT_MAX_EPITOPE_RMSD = 2.5
+DEFAULT_MIN_FNAT = 0.50
+VALIDATION_TEMPLATE_MODES = {"auto", "true", "false"}
+VALIDATION_HOTSPOT_MODES = {"auto", "always", "never"}
+VALIDATION_TARGET_MSA_MODES = {"none", "provided", "server"}
+VALIDATION_BINDER_MSA_MODES = {"auto", "none", "single_sequence"}
+VALIDATION_MSA_PAIRING_STRATEGIES = {"greedy", "query_only", "copy_non_pairing"}
 HOTSPOT_LOSS_MODES = {"entropy_hotspot", "probability_hinge"}
 BINDER_TARGET_CONTACT_MODES = {"legacy", "mosaic_cdr"}
 MOSAIC_FRAMEWORK_CONTACT_PENALTY_SCOPES = {"auto", "hotspot", "target_all"}
@@ -230,6 +256,119 @@ class AnalysisConfig:
         }
 
 
+class ValidationConfigError(ValueError):
+    """Raised when the optional validation section in campaign YAML is invalid."""
+
+
+def _is_mol1_model_name(model_name: str) -> bool:
+    normalized = str(model_name or "").strip().lower()
+    return normalized in {"mol-1", "mol1"} or normalized.startswith("mol-1-")
+
+
+def _is_protenix_model_name(model_name: str) -> bool:
+    normalized = str(model_name or "").strip().lower()
+    return normalized.startswith("protenix")
+
+
+@dataclass(frozen=True)
+class Mol1ValidationConfig:
+    use_template: str = "auto"
+    seeds: tuple[int, ...] = DEFAULT_MOL1_SEEDS
+    samples: int = DEFAULT_MOL1_SAMPLES
+    steps: int = DEFAULT_MOL1_STEPS
+    recycles: int = DEFAULT_MOL1_RECYCLES
+    timeout_seconds: int | float = DEFAULT_MOL1_TIMEOUT_SECONDS
+    no_fp8: bool = False
+    pose_gate_enabled: bool = True
+    max_ib_rmsd: float = DEFAULT_MAX_IB_RMSD
+    max_epitope_rmsd: float = DEFAULT_MAX_EPITOPE_RMSD
+    min_fnat: float = DEFAULT_MIN_FNAT
+    cf_af3_binary: str | None = None
+    weights_dir: str | None = None
+    batch_size: int = DEFAULT_MOL1_BATCH_SIZE
+    memory_gb: int | None = None
+    require_complete_samples: bool = True
+    use_msa: bool | None = None
+    msa_server_url: str | None = None
+    target_msa_dir: str | None = None
+    target_msa_map_csv: str | None = None
+    msa_cache_root: str | None = None
+    scratch_root: str | None = None
+    keep_debug: bool | None = None
+
+    @property
+    def pose_gate(self) -> bool:
+        return self.pose_gate_enabled
+
+
+@dataclass(frozen=True)
+class ProtenixValidationConfig:
+    enabled: bool = False
+    command: str | None = None
+    python: str | None = None
+    root: str | None = None
+    checkpoint_dir: str | None = None
+    seeds: tuple[int, ...] | None = None
+    n_sample: int | None = None
+    n_step: int | None = None
+    n_cycle: int | None = None
+    token_limit: int | None = None
+    use_msa: bool | None = None
+    use_template: str | None = None
+    keep_validation_debug: bool | None = None
+    timeout_seconds: int | None = None
+    heartbeat_interval: float | None = None
+    batch_size: int | None = None
+    target_msa_dir: str | None = None
+    target_msa_map_csv: str | None = None
+    msa_server_url: str | None = None
+    msa_cache_root: str | None = None
+    msa_pairing_strategy: str | None = None
+    ipsae_script: str | None = None
+    ipsae_python: str | None = None
+    ipsae_pae_cutoff: float | None = None
+    ipsae_dist_cutoff: float | None = None
+    scratch_root: str | None = None
+
+
+@dataclass(frozen=True)
+class ValidationConfig:
+    model: str = DEFAULT_VALIDATE_MODEL
+    additional_models: tuple[str, ...] = ()
+    top_k: int | None = None
+    min_esm_iptm: float | None = None
+    min_validation_iptm: float | None = None
+    min_validation_ipsae: float | None = None
+    require_hotspot_contact: str | None = None
+    max_attempts: int | None = None
+    validation_hotspot_cutoff_angstrom: float | None = None
+    use_template: str | None = None
+    use_msa: bool | None = None
+    target_msa_mode: str | None = None
+    binder_msa_mode: str | None = None
+    msa_server_url: str | None = None
+    target_msa_dir: str | None = None
+    target_msa_map_csv: str | None = None
+    msa_cache_root: str | None = None
+    msa_pairing_strategy: str | None = None
+    mol1: Mol1ValidationConfig = field(default_factory=Mol1ValidationConfig)
+    protenix: ProtenixValidationConfig = field(default_factory=ProtenixValidationConfig)
+
+    @property
+    def additional_validation_models(self) -> tuple[str, ...]:
+        resolved = self.resolved_validation_models()
+        return resolved[1:]
+
+    def resolved_validation_models(self) -> tuple[str, ...]:
+        models: list[str] = [self.model]
+        for extra in self.additional_models:
+            if extra not in models:
+                models.append(extra)
+        if self.protenix.enabled and not any(_is_protenix_model_name(m) for m in models):
+            models.append(PROTENIX_VALIDATE_MODEL)
+        return tuple(models)
+
+
 @dataclass(frozen=True)
 class CampaignConfig:
     target_name: str
@@ -257,6 +396,11 @@ class CampaignConfig:
     target_geometry_drift: TargetGeometryDriftConfig
     analysis: AnalysisConfig
     output: Path
+    kernel_backend: str | None = None
+    early_exit_mode: str | None = None
+    design_batch_size: int | None = None
+    harvest_extra_candidates: int = 0
+    validation: ValidationConfig | None = None
 
     @property
     def binder_name(self) -> str:
@@ -330,6 +474,14 @@ class CampaignConfig:
             ]
         if self.seeds[0] != 0:
             campaign["seed_start"] = self.seeds[0]
+        if self.kernel_backend is not None:
+            campaign["kernel_backend"] = self.kernel_backend
+        if self.early_exit_mode is not None:
+            campaign["early_exit_mode"] = self.early_exit_mode
+        if self.design_batch_size is not None:
+            campaign["design_batch_size"] = self.design_batch_size
+        if self.harvest_extra_candidates:
+            campaign["harvest_extra_candidates"] = self.harvest_extra_candidates
         return {
             "target": target,
             "binder": self.binder.to_resolved_dict(),
@@ -384,6 +536,18 @@ class ConfigCheckResult:
     errors: tuple[str, ...]
     warnings: tuple[str, ...] = ()
     prepared_target: PreparedTarget | None = None
+    validation_error: bool = False
+
+
+def resolve_kernel_backend_name(value: str, *, field_name: str = "kernel_backend") -> str:
+    if not isinstance(value, str) or not value.strip():
+        choices = ", ".join(sorted(KERNEL_BACKEND_ALIASES))
+        raise ValueError(f"{field_name} must be one of: {choices}")
+    normalized = value.strip().lower()
+    if normalized not in KERNEL_BACKEND_ALIASES:
+        choices = ", ".join(sorted(KERNEL_BACKEND_ALIASES))
+        raise ValueError(f"{field_name} must be one of: {choices}")
+    return KERNEL_BACKEND_ALIASES[normalized]
 
 
 def resolve_esmfold2_model_name(value: str) -> str:
@@ -403,6 +567,14 @@ def check_campaign_config(
     warnings: list[str] = []
     try:
         config = load_campaign_config(config_path, output_override=output_override)
+    except ValidationConfigError as exc:
+        return ConfigCheckResult(
+            ok=False,
+            config_path=config_path,
+            config=None,
+            errors=(str(exc),),
+            validation_error=True,
+        )
     except Exception as exc:
         return ConfigCheckResult(
             ok=False,
@@ -524,6 +696,49 @@ def load_campaign_config(
     steps = int(campaign.get("steps", 150))
     if steps <= 0:
         raise ValueError("campaign.steps must be positive")
+    kernel_backend: str | None = None
+    if campaign.get("kernel_backend") is not None:
+        kernel_backend = resolve_kernel_backend_name(
+            campaign["kernel_backend"],
+            field_name="campaign.kernel_backend",
+        )
+    early_exit_raw = campaign.get("early_exit_mode", campaign.get("early_exit"))
+    early_exit_mode: str | None = None
+    if early_exit_raw is not None:
+        early_exit_mode = _parse_choice(
+            early_exit_raw,
+            "campaign.early_exit_mode",
+            EARLY_EXIT_MODES,
+        )
+    design_batch_size: int | None = None
+    if campaign.get("design_batch_size") is not None:
+        raw_batch_size = campaign["design_batch_size"]
+        if not isinstance(raw_batch_size, int) or isinstance(raw_batch_size, bool):
+            raise ValueError("campaign.design_batch_size must be an integer")
+        if raw_batch_size <= 0:
+            raise ValueError("campaign.design_batch_size must be positive")
+        design_batch_size = raw_batch_size
+    harvest_extra_candidates = _optional_int(
+        campaign,
+        "campaign.harvest_extra_candidates",
+        "harvest_extra_candidates",
+        default=0,
+    )
+    if harvest_extra_candidates < 0:
+        raise ValueError("campaign.harvest_extra_candidates must be non-negative")
+
+    validation_raw = raw.get("validation")
+    validation_config: ValidationConfig | None = None
+    if validation_raw is not None:
+        try:
+            validation_config = parse_validation_config(
+                validation_raw,
+                base_dir=config_path.parent,
+            )
+        except ValidationConfigError:
+            raise
+        except ValueError as exc:
+            raise ValidationConfigError(str(exc)) from exc
 
     output_value = output_override if output_override is not None else raw.get("output")
     if output_value is None:
@@ -699,6 +914,11 @@ def load_campaign_config(
         target_geometry_drift=target_geometry_drift,
         analysis=analysis,
         output=Path(output_value).expanduser(),
+        kernel_backend=kernel_backend,
+        early_exit_mode=early_exit_mode,
+        design_batch_size=design_batch_size,
+        harvest_extra_candidates=harvest_extra_candidates,
+        validation=validation_config,
     )
 
 
@@ -1753,3 +1973,453 @@ def _coerce_non_negative_int(value: Any, field_name: str) -> int:
     if value < 0:
         raise ValueError(f"{field_name} must be non-negative")
     return value
+
+
+def parse_validation_config(
+    raw: Any,
+    *,
+    base_dir: Path | None = None,
+) -> ValidationConfig:
+    if not isinstance(raw, dict):
+        raise ValidationConfigError("validation must be a mapping")
+    submaps: dict[str, dict[str, Any]] = {}
+    for key in ("mol1", "protenix", "msa"):
+        sub = raw.get(key)
+        if sub is not None and not isinstance(sub, dict):
+            raise ValidationConfigError(f"validation.{key} must be a mapping")
+        submaps[key] = sub or {}
+    mol1_map, protenix_map, msa_map = submaps["mol1"], submaps["protenix"], submaps["msa"]
+
+    additional_models_raw = raw.get("additional_models")
+    additional_models: tuple[str, ...] = ()
+    if additional_models_raw is not None:
+        if not isinstance(additional_models_raw, list) or not all(
+            isinstance(item, str) and item.strip() for item in additional_models_raw
+        ):
+            raise ValidationConfigError(
+                "validation.additional_models must be a list of non-empty strings"
+            )
+        additional_models = tuple(item.strip() for item in additional_models_raw)
+
+    explicit_model = _first_val_present(raw, ("validate_model", "model", "model_name"))
+    if explicit_model is not None:
+        if not isinstance(explicit_model, str) or not explicit_model.strip():
+            raise ValidationConfigError("validation.model must be a non-empty string")
+        model = explicit_model.strip()
+    elif (
+        raw.get("protenix") is not None
+        and bool(protenix_map)
+        and raw.get("mol1") is None
+        and "enabled" not in protenix_map
+        and additional_models_raw is None
+    ):
+        # Preserve backward compatibility for legacy Protenix-only YAML files.
+        model = PROTENIX_VALIDATE_MODEL
+    else:
+        model = DEFAULT_VALIDATE_MODEL
+
+    top_k_raw = _first_val_present(raw, ("validate_top_k", "top_k"))
+    top_template_raw = _first_val_present(raw, ("use_template",))
+    top_use_template = (
+        None
+        if top_template_raw is None
+        else _parse_val_template_mode(top_template_raw, "validation.use_template")
+    )
+    msa_src = {**raw, **msa_map}
+
+    return ValidationConfig(
+        model=model,
+        additional_models=additional_models,
+        top_k=None if top_k_raw is None else _parse_val_top_k(top_k_raw, "validation.top_k"),
+        min_esm_iptm=_parse_val_optional_float(raw, ("min_esm_iptm",), "validation.min_esm_iptm"),
+        min_validation_iptm=_parse_val_optional_float(
+            raw, ("min_validation_iptm", "min_iptm"), "validation.min_validation_iptm"
+        ),
+        min_validation_ipsae=_parse_val_optional_float(
+            raw,
+            ("min_validation_ipsae", "min_ipsae", "min_validation_ipSAE"),
+            "validation.min_validation_ipsae",
+            non_negative=True,
+        ),
+        require_hotspot_contact=_parse_val_optional_choice(
+            raw, ("require_hotspot_contact",), VALIDATION_HOTSPOT_MODES, "validation.require_hotspot_contact"
+        ),
+        max_attempts=_parse_val_optional_int(
+            raw, ("max_attempts",), "validation.max_attempts", positive=True
+        ),
+        validation_hotspot_cutoff_angstrom=_parse_val_optional_float(
+            raw,
+            ("validation_hotspot_cutoff_angstrom", "hotspot_cutoff_angstrom", "hotspot_contact_cutoff_angstrom"),
+            "validation.validation_hotspot_cutoff_angstrom",
+            positive=True,
+        ),
+        use_template=top_use_template,
+        use_msa=_parse_val_optional_bool(
+            msa_map if "use_msa" in msa_map else raw,
+            ("use_msa",),
+            "validation.msa.use_msa" if "use_msa" in msa_map else "validation.use_msa",
+        ),
+        target_msa_mode=_parse_val_optional_choice(
+            msa_src, ("target_msa_mode", "target"), VALIDATION_TARGET_MSA_MODES, "validation.msa.target"
+        ),
+        binder_msa_mode=_parse_val_optional_choice(
+            msa_src, ("binder_msa_mode", "binder_msa", "binder"), VALIDATION_BINDER_MSA_MODES, "validation.msa.binder"
+        ),
+        msa_server_url=_parse_val_optional_str(
+            msa_src, ("msa_server", "msa_server_url", "server_url"), "validation.msa.server_url"
+        ),
+        target_msa_dir=_parse_val_optional_path(
+            msa_src, ("target_msa_dir",), "validation.msa.target_msa_dir", base_dir
+        ),
+        target_msa_map_csv=_parse_val_optional_path(
+            msa_src, ("target_msa_map_csv",), "validation.msa.target_msa_map_csv", base_dir
+        ),
+        msa_cache_root=_parse_val_optional_path(
+            msa_src, ("msa_cache_root",), "validation.msa.msa_cache_root", base_dir
+        ),
+        msa_pairing_strategy=_parse_val_optional_choice(
+            msa_src, ("msa_pairing_strategy",), VALIDATION_MSA_PAIRING_STRATEGIES, "validation.msa.msa_pairing_strategy"
+        ),
+        mol1=_parse_mol1_validation_config(
+            mol1_map, default_use_template=top_use_template or "auto", base_dir=base_dir
+        ),
+        protenix=_parse_protenix_validation_config(protenix_map, base_dir=base_dir),
+    )
+
+
+def _parse_mol1_validation_config(
+    raw: dict[str, Any],
+    *,
+    default_use_template: str,
+    base_dir: Path | None,
+) -> Mol1ValidationConfig:
+    template_raw = _first_val_present(raw, ("use_template",))
+    seeds_raw = _first_val_present(raw, ("seeds",))
+    return Mol1ValidationConfig(
+        use_template=(
+            default_use_template
+            if template_raw is None
+            else _parse_val_template_mode(template_raw, "validation.mol1.use_template")
+        ),
+        seeds=(
+            DEFAULT_MOL1_SEEDS
+            if seeds_raw is None
+            else _parse_val_seeds(seeds_raw, "validation.mol1.seeds")
+        ),
+        samples=_parse_val_optional_int(
+            raw, ("samples",), "validation.mol1.samples", default=DEFAULT_MOL1_SAMPLES, positive=True
+        ),
+        steps=_parse_val_optional_int(
+            raw, ("steps",), "validation.mol1.steps", default=DEFAULT_MOL1_STEPS, positive=True
+        ),
+        recycles=_parse_val_optional_int(
+            raw, ("recycles",), "validation.mol1.recycles", default=DEFAULT_MOL1_RECYCLES, non_negative=True
+        ),
+        timeout_seconds=_parse_val_optional_float(
+            raw,
+            ("timeout_seconds",),
+            "validation.mol1.timeout_seconds",
+            default=DEFAULT_MOL1_TIMEOUT_SECONDS,
+            positive=True,
+        ),
+        no_fp8=bool(_parse_val_optional_bool(raw, ("no_fp8",), "validation.mol1.no_fp8", default=False)),
+        pose_gate_enabled=bool(
+            _parse_val_optional_bool(
+                raw, ("pose_gate_enabled", "pose_gate"), "validation.mol1.pose_gate_enabled", default=True
+            )
+        ),
+        max_ib_rmsd=_parse_val_optional_float(
+            raw, ("max_ib_rmsd",), "validation.mol1.max_ib_rmsd", default=DEFAULT_MAX_IB_RMSD, positive=True
+        ),
+        max_epitope_rmsd=_parse_val_optional_float(
+            raw,
+            ("max_epitope_rmsd",),
+            "validation.mol1.max_epitope_rmsd",
+            default=DEFAULT_MAX_EPITOPE_RMSD,
+            positive=True,
+        ),
+        min_fnat=_parse_val_optional_float(
+            raw, ("min_fnat",), "validation.mol1.min_fnat", default=DEFAULT_MIN_FNAT, unit_interval=True
+        ),
+        cf_af3_binary=_parse_val_optional_path(
+            raw, ("cf_af3_binary", "cf_af3_bin"), "validation.mol1.cf_af3_binary", base_dir
+        ),
+        weights_dir=_parse_val_optional_path(
+            raw, ("weights_dir",), "validation.mol1.weights_dir", base_dir
+        ),
+        batch_size=_parse_val_optional_int(
+            raw, ("batch_size",), "validation.mol1.batch_size", default=DEFAULT_MOL1_BATCH_SIZE, positive=True
+        ),
+        memory_gb=_parse_val_optional_int(
+            raw, ("memory_gb",), "validation.mol1.memory_gb", positive=True
+        ),
+        require_complete_samples=bool(
+            _parse_val_optional_bool(
+                raw, ("require_complete_samples",), "validation.mol1.require_complete_samples", default=True
+            )
+        ),
+        use_msa=_parse_val_optional_bool(raw, ("use_msa",), "validation.mol1.use_msa"),
+        msa_server_url=_parse_val_optional_str(
+            raw, ("msa_server", "msa_server_url", "server_url"), "validation.mol1.msa_server_url"
+        ),
+        target_msa_dir=_parse_val_optional_path(
+            raw, ("target_msa_dir",), "validation.mol1.target_msa_dir", base_dir
+        ),
+        target_msa_map_csv=_parse_val_optional_path(
+            raw, ("target_msa_map_csv",), "validation.mol1.target_msa_map_csv", base_dir
+        ),
+        msa_cache_root=_parse_val_optional_path(
+            raw, ("msa_cache_root",), "validation.mol1.msa_cache_root", base_dir
+        ),
+        scratch_root=_parse_val_optional_path(
+            raw, ("scratch_root",), "validation.mol1.scratch_root", base_dir
+        ),
+        keep_debug=_parse_val_optional_bool(
+            raw, ("keep_debug", "keep_validation_debug"), "validation.mol1.keep_debug"
+        ),
+    )
+
+
+def _parse_protenix_validation_config(
+    raw: dict[str, Any],
+    *,
+    base_dir: Path | None,
+) -> ProtenixValidationConfig:
+    seeds_raw = _first_val_present(raw, ("seeds",))
+    template_raw = _first_val_present(raw, ("use_template",))
+    return ProtenixValidationConfig(
+        enabled=bool(_parse_val_optional_bool(raw, ("enabled",), "validation.protenix.enabled", default=False)),
+        command=_parse_val_optional_str(
+            raw, ("protenix_command", "command"), "validation.protenix.command"
+        ),
+        python=_parse_val_optional_str(
+            raw, ("protenix_python", "python"), "validation.protenix.python"
+        ),
+        root=_parse_val_optional_path(
+            raw, ("protenix_root", "root"), "validation.protenix.root", base_dir
+        ),
+        checkpoint_dir=_parse_val_optional_path(
+            raw, ("protenix_checkpoint_dir", "checkpoint_dir"), "validation.protenix.checkpoint_dir", base_dir
+        ),
+        seeds=None if seeds_raw is None else _parse_val_seeds(seeds_raw, "validation.protenix.seeds"),
+        n_sample=_parse_val_optional_int(
+            raw, ("n_sample", "samples"), "validation.protenix.n_sample", positive=True
+        ),
+        n_step=_parse_val_optional_int(
+            raw, ("n_step", "steps"), "validation.protenix.n_step", positive=True
+        ),
+        n_cycle=_parse_val_optional_int(
+            raw, ("n_cycle", "cycles"), "validation.protenix.n_cycle", positive=True
+        ),
+        token_limit=_parse_val_optional_int(
+            raw, ("token_limit",), "validation.protenix.token_limit", positive=True
+        ),
+        use_msa=_parse_val_optional_bool(raw, ("use_msa",), "validation.protenix.use_msa"),
+        use_template=(
+            None
+            if template_raw is None
+            else _parse_val_template_mode(template_raw, "validation.protenix.use_template")
+        ),
+        keep_validation_debug=_parse_val_optional_bool(
+            raw, ("keep_validation_debug", "keep_debug"), "validation.protenix.keep_validation_debug"
+        ),
+        timeout_seconds=_parse_val_optional_int(
+            raw, ("timeout_seconds",), "validation.protenix.timeout_seconds", positive=True
+        ),
+        heartbeat_interval=_parse_val_optional_float(
+            raw, ("heartbeat_interval", "heartbeat_interval_seconds"), "validation.protenix.heartbeat_interval"
+        ),
+        batch_size=_parse_val_optional_int(
+            raw, ("validation_batch_size", "batch_size"), "validation.protenix.batch_size", positive=True
+        ),
+        target_msa_dir=_parse_val_optional_path(
+            raw, ("target_msa_dir",), "validation.protenix.target_msa_dir", base_dir
+        ),
+        target_msa_map_csv=_parse_val_optional_path(
+            raw, ("target_msa_map_csv",), "validation.protenix.target_msa_map_csv", base_dir
+        ),
+        msa_server_url=_parse_val_optional_str(
+            raw, ("msa_server", "msa_server_url", "server_url"), "validation.protenix.msa_server_url"
+        ),
+        msa_cache_root=_parse_val_optional_path(
+            raw, ("msa_cache_root",), "validation.protenix.msa_cache_root", base_dir
+        ),
+        msa_pairing_strategy=_parse_val_optional_choice(
+            raw, ("msa_pairing_strategy",), VALIDATION_MSA_PAIRING_STRATEGIES, "validation.protenix.msa_pairing_strategy"
+        ),
+        ipsae_script=_parse_val_optional_path(
+            raw, ("ipsae_script",), "validation.protenix.ipsae_script", base_dir
+        ),
+        ipsae_python=_parse_val_optional_str(
+            raw, ("ipsae_python",), "validation.protenix.ipsae_python"
+        ),
+        ipsae_pae_cutoff=_parse_val_optional_float(
+            raw, ("ipsae_pae_cutoff",), "validation.protenix.ipsae_pae_cutoff"
+        ),
+        ipsae_dist_cutoff=_parse_val_optional_float(
+            raw, ("ipsae_dist_cutoff",), "validation.protenix.ipsae_dist_cutoff"
+        ),
+        scratch_root=_parse_val_optional_path(
+            raw, ("scratch_root",), "validation.protenix.scratch_root", base_dir
+        ),
+    )
+
+
+def _first_val_present(mapping: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def _parse_val_optional_str(
+    mapping: dict[str, Any], keys: tuple[str, ...], field_name: str
+) -> str | None:
+    value = _first_val_present(mapping, keys)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationConfigError(f"{field_name} must be a non-empty string")
+    return value.strip()
+
+
+def _parse_val_optional_path(
+    mapping: dict[str, Any], keys: tuple[str, ...], field_name: str, base_dir: Path | None
+) -> str | None:
+    value = _first_val_present(mapping, keys)
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        raise ValidationConfigError(f"{field_name} must be a non-empty path")
+    path = Path(text).expanduser()
+    if base_dir is not None and not path.is_absolute():
+        path = (base_dir / path).resolve()
+    return str(path)
+
+
+def _parse_val_optional_float(
+    mapping: dict[str, Any],
+    keys: tuple[str, ...],
+    field_name: str,
+    *,
+    default: float | None = None,
+    positive: bool = False,
+    non_negative: bool = False,
+    unit_interval: bool = False,
+) -> float | None:
+    value = _first_val_present(mapping, keys)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationConfigError(f"{field_name} must be a number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValidationConfigError(f"{field_name} must be finite")
+    if positive and result <= 0:
+        raise ValidationConfigError(f"{field_name} must be positive")
+    if non_negative and result < 0:
+        raise ValidationConfigError(f"{field_name} must be non-negative")
+    if unit_interval and not (0.0 <= result <= 1.0):
+        raise ValidationConfigError(f"{field_name} must be within [0, 1]")
+    return result
+
+
+def _parse_val_optional_int(
+    mapping: dict[str, Any],
+    keys: tuple[str, ...],
+    field_name: str,
+    *,
+    default: int | None = None,
+    positive: bool = False,
+    non_negative: bool = False,
+) -> int | None:
+    value = _first_val_present(mapping, keys)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationConfigError(f"{field_name} must be an integer")
+    if positive and value <= 0:
+        raise ValidationConfigError(f"{field_name} must be positive")
+    if non_negative and value < 0:
+        raise ValidationConfigError(f"{field_name} must be non-negative")
+    return value
+
+
+def _parse_val_optional_bool(
+    mapping: dict[str, Any],
+    keys: tuple[str, ...],
+    field_name: str,
+    *,
+    default: bool | None = None,
+) -> bool | None:
+    value = _first_val_present(mapping, keys)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off"}:
+            return False
+    raise ValidationConfigError(f"{field_name} must be a boolean")
+
+
+def _parse_val_optional_choice(
+    mapping: dict[str, Any], keys: tuple[str, ...], choices: set[str], field_name: str
+) -> str | None:
+    value = _first_val_present(mapping, keys)
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text not in choices:
+        raise ValidationConfigError(f"{field_name} must be one of: {', '.join(sorted(choices))}")
+    return text
+
+
+def _parse_val_template_mode(value: Any, field_name: str) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    text = str(value).strip().lower()
+    if text in VALIDATION_TEMPLATE_MODES:
+        return text
+    if text in {"1", "yes", "on"}:
+        return "true"
+    if text in {"0", "no", "off"}:
+        return "false"
+    raise ValidationConfigError(f"{field_name} must be one of: auto, true, false")
+
+
+def _parse_val_top_k(value: Any, field_name: str) -> int | None:
+    if isinstance(value, str) and value.strip().lower() == "all":
+        return None
+    try:
+        parsed = -1 if isinstance(value, bool) else int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationConfigError(f"{field_name} must be a positive integer or all") from exc
+    if parsed <= 0:
+        raise ValidationConfigError(f"{field_name} must be a positive integer or all")
+    return parsed
+
+
+def _parse_val_seeds(value: Any, field_name: str) -> tuple[int, ...]:
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ValidationConfigError(f"{field_name} must not be empty")
+        if any(isinstance(item, bool) or not isinstance(item, int) or item < 0 for item in value):
+            raise ValidationConfigError(f"{field_name} must contain non-negative integers")
+        return tuple(value)
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split(",") if part.strip()]
+        if not parts:
+            raise ValidationConfigError(f"{field_name} must not be empty")
+        try:
+            parsed = tuple(int(part) for part in parts)
+        except ValueError as exc:
+            raise ValidationConfigError(f"{field_name} must contain non-negative integers") from exc
+        if any(seed < 0 for seed in parsed):
+            raise ValidationConfigError(f"{field_name} must contain non-negative integers")
+        return parsed
+    raise ValidationConfigError(f"{field_name} must be a list of non-negative integers")

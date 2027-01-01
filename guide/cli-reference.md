@@ -2,272 +2,230 @@
 
 [← Back to README](../README.md) · [Documentation index](README.md)
 
-All commands are invoked as `uv run esmfold2-pipeline <command> ...`.
+Invoke all commands as `uv run esmfold2-pipeline <command> ...` (or
+`esmfold2-pipeline <command> ...` after activating the virtual environment).
 
 ## Start here: `launch`
 
-**Most campaigns are a single command: `launch`.** It runs the whole flow end to
-end — validate the config, plan the campaign, generate every design, score each
-one with the ESMFold2 critic, aggregate metrics, select/export the shortlist,
-and run validation/analysis when the config has a `validation` block — on a
-single GPU or across many (pass `--gpus`; see
-[Multi-GPU execution](#multi-gpu-execution)). You do **not** need `run-multi`
-for a multi-GPU campaign; `launch --gpus ...` handles it.
+`launch` runs the entire lifecycle in one command — validate config, plan
+shards, design binders, fold with the ESMFold2 critic, aggregate metrics,
+select and export the shortlist, and run structural validation and consensus
+ranking when configured — on one GPU or across all visible GPUs (`--gpus all`).
 
-`launch` accepts a YAML config:
+From a YAML config:
 
 ```bash
 uv run esmfold2-pipeline launch config.yaml --esm-repo "$ESM_REPO" --gpus all
 ```
 
-or, for simpler campaigns, no YAML at all — describe the target and binder with
-flags and `launch` writes the config for you before running:
+Without YAML (the pipeline writes `config.yaml` and `resolved_config.yaml` into
+`--out` before running):
 
 ```bash
 uv run esmfold2-pipeline launch \
+  --target-name demo_target \
   --target-sequence ACDEFGHIKLMNPQRSTVWY --scaffold miniprotein \
   --num-designs 100 --steps 150 --out runs/demo \
   --esm-repo "$ESM_REPO" --gpus all
 ```
 
-The YAML-free flags (`--target-sequence`, `--target-structure`, `--scaffold`,
-`--frameworks`, `--hotspot`, `--length`, `--num-designs`, `--steps`, `--model`)
-are listed under [Useful flags](#useful-flags). To add an independent structural
-check to a YAML campaign, add a `validation` block; see
-[Protenix validation](validation.md).
+Add `--validate-model mol-1` (or `--protenix` to run Protenix V2 alongside
+Mol-1) on a no-YAML launch, or add a `validation:` block in YAML; see
+[Structural validation](validation.md).
 
-To resume an existing campaign and regenerate downstream outputs, point
-`launch` at the campaign directory:
+### Resuming a campaign
 
-```bash
-uv run esmfold2-pipeline launch /path/to/runs/my-campaign-n100 \
-  --esm-repo "$ESM_REPO" --gpus all
-```
-
-You can also rerun the same YAML config:
-
-```bash
-uv run esmfold2-pipeline launch config.yaml --esm-repo "$ESM_REPO" --gpus all
-```
-
-If `config.yaml` resolves to an existing output directory with `campaign.sqlite`,
-`launch` resumes that campaign as long as the semantic config matches. A
-different config pointed at the same output directory is rejected instead of
-mixing runs.
-
-For YAML-free campaigns, the first `launch --target-sequence ... --out runs/demo`
-writes `config.yaml` and `resolved_config.yaml` into `runs/demo`. Resume with
-the campaign directory form:
+Point `launch` at the existing campaign directory or rerun the same matching
+YAML config:
 
 ```bash
 uv run esmfold2-pipeline launch runs/demo --esm-repo "$ESM_REPO" --gpus all
+uv run esmfold2-pipeline launch config.yaml --esm-repo "$ESM_REPO" --gpus all
 ```
 
-Resume mode accepts runtime and final-output flags such as `--gpus`,
-`--gpu-id`, `--max-designs`, `--skip-validation`, and `--analysis-top-k`, but
-not `--out` or YAML-free target/scaffold flags. Those would describe a new
-campaign rather than the existing one.
+If a different config targets an existing campaign directory with
+`campaign.sqlite`, `launch` rejects it instead of mixing runs. Resume mode
+accepts runtime and post-processing flags (`--gpus`, `--gpu-id`, `--max-shards`,
+`--max-designs`, `--skip-validation`, `--analysis-top-k`, `--kernel-backend`,
+`--early-exit`, `--design-batch-size`), but not `--out` or YAML-free
+target/scaffold flags.
 
 ## Core commands
 
-`launch` runs the commands below for you. They are also exposed individually for
-when you want manual control over a single step.
+`launch` orchestrates these commands automatically; invoke them individually
+when you want to separate planning (e.g. on a login node) from GPU execution.
 
 | Command | Purpose |
 | --- | --- |
-| `launch [config.yaml\|CAMPAIGN_DIR]` | **The all-in-one.** Validate, plan, design, score, aggregate, select, export, and optionally validate/analyze a campaign. Also resumes an existing campaign directory. Single- or multi-GPU. |
-| `check config.yaml` | Validate a config without creating campaign state. |
-| `plan config.yaml` | Create `campaign.sqlite` and expand the campaign into one shard (task) per design. |
-| `run CAMPAIGN_DIR` | Run pending designs on one local GPU. |
-| `run-multi CAMPAIGN_DIR` | Run pending designs across several GPUs (one worker per GPU). |
-| `status CAMPAIGN_DIR` | Show progress, per-design state, attempts, and artifact issues. |
-| `aggregate CAMPAIGN_DIR` | Write `esmfold2/metrics_all.csv`. |
+| `launch [config.yaml\|CAMPAIGN_DIR]` | End-to-end campaign runner and resumer (single- or multi-GPU). |
+| `check config.yaml` | Validate a config (and optionally `--env` / `--models`) without creating campaign state. |
+| `plan config.yaml` | Initialize `campaign.sqlite` and expand designs into deterministic shards. |
+| `run CAMPAIGN_DIR` | Run pending design shards on one local GPU. |
+| `run-multi CAMPAIGN_DIR --gpus ...` | Run pending design shards across multiple GPUs (one worker per GPU). |
+| `status CAMPAIGN_DIR [--json]` | Reconcile SQLite state against artifacts and print progress (schema v1 JSON with `--json`). |
+| `aggregate CAMPAIGN_DIR` | Write `esmfold2/metrics_all.csv` and refresh `esmfold2/campaign_summary.json`. |
 | `select CAMPAIGN_DIR` | Deduplicate and rank completed designs into `esmfold2/selected_designs.csv`. |
-| `export CAMPAIGN_DIR` | Copy the selected structures into `esmfold2/selected_structures/`. |
+| `export CAMPAIGN_DIR` | Copy selected PDBs and manifest into `esmfold2/selected_structures/`. |
 
-`plan` prints the resolved campaign directory and example `run`, `run-multi`,
-and `status` commands so you do not have to copy the output path from YAML.
-
-### Running the steps manually
-
-`launch` is the recommended path. Run the lifecycle yourself only when you want
-to separate validation, planning, and execution — for example, to validate and
-plan on a login node, then execute on GPU nodes:
+Manual lifecycle example:
 
 ```bash
-uv run esmfold2-pipeline check config.yaml \
-  --esm-repo "$ESM_REPO" \
-  --env \
-  --models \
-  --gpu-id 0
-
+uv run esmfold2-pipeline check config.yaml --esm-repo "$ESM_REPO" --env --models --gpu-id 0
 uv run esmfold2-pipeline plan config.yaml
-
-uv run esmfold2-pipeline run-multi \
-  /path/to/runs/my-campaign-n100 \
-  --esm-repo "$ESM_REPO" \
-  --gpus 0-3
-
-uv run esmfold2-pipeline status /path/to/runs/my-campaign-n100
-uv run esmfold2-pipeline aggregate /path/to/runs/my-campaign-n100
-uv run esmfold2-pipeline select /path/to/runs/my-campaign-n100 --max-designs 84
-uv run esmfold2-pipeline export /path/to/runs/my-campaign-n100
+uv run esmfold2-pipeline run-multi /path/to/runs/my-campaign --esm-repo "$ESM_REPO" --gpus 0-3
+uv run esmfold2-pipeline status /path/to/runs/my-campaign
+uv run esmfold2-pipeline aggregate /path/to/runs/my-campaign
+uv run esmfold2-pipeline select /path/to/runs/my-campaign --max-designs 84
+uv run esmfold2-pipeline export /path/to/runs/my-campaign
 ```
 
 ## Preflight and validation commands
 
 | Command | Purpose |
 | --- | --- |
-| `check-env` | Verify ESM, Torch, CUDA, and, by default, the local ESM runtime APIs used by the local design loop. With `ESMFOLD2_PIPELINE_DESIGN_BACKEND=tutorial`, verify the ESM cookbook tutorial file instead. |
-| `check-models` | Load the configured model set on a GPU. Uses the selected design backend. |
-| `check-protenix` / `validate-check-env` | Verify optional Protenix validation dependencies. |
-| `validate-conditioning` | Fold-only GPU validation for target distogram conditioning. |
-| `validate-plan CAMPAIGN_DIR` | Plan optional Protenix validation tasks from completed critic rows. |
+| `check-env` | Verify ESM, Torch, CUDA/MPS, and local runtime APIs (`--no-tutorial`, `--local-runtime`, `--json`). |
+| `check-models` | Load configured ESMFold2 + ESMC weights on a GPU (`--model`, `--inversion-model-name`, `--critic-name`, `--gpu-id`). |
+| `check-mol1` | Verify default Mol-1 validator (`cf-af3` executable, `mol1.int8.bin.zst`, device/TPU visibility; `--verify-sha256`, `--json`). |
+| `check-protenix` | Verify optional Protenix V2 runtime, checkpoint directory, and ipSAE script (`--json`). |
+| `validate-check-env` | Verify validation dependencies; defaults to Mol-1 (pass `--model protenix-v2` or Protenix flags to check Protenix). |
+| `validate-conditioning CONFIG` | Fold-only GPU check for target distogram conditioning. |
+| `validate-plan CAMPAIGN_DIR` | Plan validation tasks from completed critic rows (defaults to `mol-1`; add `--protenix` or `--model protenix-v2`). |
 | `validate-msa-plan CAMPAIGN_DIR` | Enqueue Protenix MSA prefetch jobs from completed critic rows. |
-| `validate-msa-run CAMPAIGN_DIR` | Run rate-limited Protenix MSA prefetch jobs. |
-| `validate-msa-retry CAMPAIGN_DIR` | Reset failed Protenix MSA jobs to pending for operator retry. |
-| `validate-run CAMPAIGN_DIR` | Run pending Protenix validation tasks on one GPU. |
-| `validate-run-multi CAMPAIGN_DIR --gpus all` | Start one Protenix validation worker per GPU. |
-| `validate-report CAMPAIGN_DIR` | Write validation results and structure samples under `validation/{model}/`. |
-| `analyze CAMPAIGN_DIR` | Recompute final evaluator-consensus ranking and copy eligible top-k paired structures under `ranked_results/`; does not rerun either model. |
-| `validate CAMPAIGN_DIR` | Thin wrapper for MSA prefetch, validation planning/running, report generation, and analysis ranking. |
+| `validate-msa-run CAMPAIGN_DIR` | Run rate-limited Protenix MSA prefetch jobs (`--max-jobs`, `--stale-timeout`). |
+| `validate-msa-retry CAMPAIGN_DIR` | Reset failed Protenix MSA jobs to `pending` (`--msa-job-id`, `--candidate-id`, `--keep-attempt-count`). |
+| `validate-run CAMPAIGN_DIR` | Run pending validation tasks on one GPU or TPU chip (defaults to Mol-1; `--mock` uses mock validator). |
+| `validate-run-multi CAMPAIGN_DIR --gpus ...` | Run one validation worker per GPU or Cloud TPU chip. |
+| `validate-report CAMPAIGN_DIR` | Write `validation_results.csv`, `structure_samples.csv`, and `validation_summary.json` under `validation/{model}/`. |
+| `analyze CAMPAIGN_DIR` | Recompute final consensus ranking (`consensus_v2` / `consensus`) and copy eligible top-k paired structures under `ranked_results/` without refolding. |
+| `validate CAMPAIGN_DIR` | End-to-end validation wrapper (optional Protenix MSA prefetch, `validate-plan`, `validate-run`/`validate-run-multi`, `validate-report`, `analyze`). |
 
-See [Validation](validation.md) for the full Protenix validation lifecycle.
-
-Developer-only mock commands also exist (`plan-mock`, `run-mock`) for testing the
-SQLite/artifact contract without a GPU. See [Development checks](#development-checks).
+See [Structural validation](validation.md) for the full Mol-1 and optional
+Protenix V2 workflow.
 
 ## Useful flags
 
-"Required" is per command; "Default" is the effective default applied when the
-flag is omitted. The most-used flags first.
+### General and runtime flags
 
-| Command(s) | Flag | Required | Default | Meaning |
-| --- | --- | --- | --- | --- |
-| `launch`, `run`, `run-multi`, `check`, `check-env`, `check-models` | `--esm-repo PATH` | yes (or `ESM_REPO` env) | — | Path to the local ESM checkout. |
-| `check`, `plan`, `launch` | `--out PATH` | no-YAML launch | YAML `output` | Campaign directory; overrides `output` from the config. Not valid when resuming `launch CAMPAIGN_DIR`. |
-| `launch` | `--gpus 0,1 \| 0-3 \| all` | no | single GPU | GPUs to use: comma-separated ids, inclusive ranges, or `all` visible. Omit for a single GPU; runs one worker per GPU. |
-| `run-multi` | `--gpus 0,1 \| 0-3 \| all` | yes | — | GPUs to use (`run-multi` requires it). One worker per GPU. |
-| `launch`, `run`, `check-models`, `validate-conditioning` | `--gpu-id ID` | no | default device | Run on one specific GPU. Mutually exclusive with `--gpus`. |
-| `check-models`, `launch` | `--model ALIAS_OR_NAME` | no | `cutoff2025` | ESMFold2 weights. Aliases: `cutoff2025`, `fast-cutoff2025`, `experimental`, `fast`. |
-| `launch`, `run` | `--max-shards N` | no | all | Stop after N designs. Useful for a pilot run. |
-| `launch`, `run-multi` | `--max-shards-per-worker N` | no | all | Stop each worker after N designs. |
-| `launch`, `run`, `run-multi` | `--heartbeat-interval SECONDS` | no | `30` | Heartbeat write interval while a GPU job is active. |
-| `launch`, `run`, `run-multi` | `--stale-timeout SECONDS` | no | `max(90, 3×heartbeat)` | When an abandoned running design is reclaimed for resume. |
-| `check`, `check-models`, `launch`, `run`, `run-multi` | `--enable-hf-xet` | no | off | Do not force `HF_HUB_DISABLE_XET=1` during model loading. |
-| `check` | `--env` | no | off | Also check ESM / Torch / CUDA. |
-| `check` | `--models` | no | off | Also load the configured model set. |
-| `check-env` | `--local-runtime` | no | off | Force the local design-loop backend's ESM runtime API checks. |
+| Command(s) | Flag | Default | Meaning |
+| --- | --- | --- | --- |
+| `launch`, `run`, `run-multi`, `check`, `check-env`, `check-models` | `--esm-repo PATH` | `$ESM_REPO` | Local Biohub ESM checkout. |
+| `check`, `plan`, `launch` | `--out PATH` | YAML `output` | Campaign directory override (not valid for `launch CAMPAIGN_DIR`). |
+| `launch`, `run-multi`, `validate`, `validate-run-multi` | `--gpus 0,1 \| 0-3 \| all` | single device (`run-multi` / `validate-run-multi` require it) | Comma-separated GPU IDs, inclusive ranges, `all`, or TPU chip indices on Cloud TPU. |
+| `launch`, `run`, `check-models`, `check-mol1`, `check-protenix`, `validate`, `validate-run`, `validate-conditioning` | `--gpu-id ID` | default device | Target a single GPU or TPU chip (mutually exclusive with `--gpus`). |
+| `check-models`, `launch` | `--model ALIAS_OR_NAME` | `cutoff2025` | ESMFold2 weights (`cutoff2025`, `fast-cutoff2025`, `experimental`, `fast`). |
+| `launch`, `run`, `run-multi` | `--kernel-backend MODE` | `ariax` | Kernel backend (`ariax` / `ariax_formers` default, `auto`, `cuequivariance`, `stock`). |
+| `launch`, `run`, `run-multi` | `--no-ariax-formers` | off | Opt out of default `ariax-formers` acceleration (falls back to `cuequivariance` on CUDA or `stock` PyTorch). |
+| `launch`, `run`, `run-multi` | `--early-exit MODE` | `shadow` | Trajectory early exit: `off`, `shadow`, `safe`, `balanced`. |
+| `launch`, `run`, `run-multi` | `--design-batch-size N` | `1` | Positive trajectory batch size. |
+| `launch`, `run` | `--max-shards N` | all | Stop after N designs (useful for pilots). |
+| `launch`, `run-multi` | `--max-shards-per-worker N` | all | Stop each worker after N designs. |
+| `launch`, `run`, `run-multi`, `validate`, `validate-run`, `validate-run-multi` | `--heartbeat-interval SEC` | `30` | Heartbeat write interval for active workers. |
+| `launch`, `run`, `run-multi`, `validate`, `validate-run-multi`, `validate-msa-run` | `--stale-timeout SEC` | `max(90, 3×heartbeat)` | Age after which an abandoned `running` task is reclaimed. |
+| `launch`, `run`, `run-multi` | `--disable-local-runtime-cache` | off | Reload ESMFold2/ESMC models between shards instead of reusing resident weights. |
+| `check`, `check-models`, `launch`, `run`, `run-multi`, `run-gpu-smoke` | `--enable-hf-xet` | off | Do not force `HF_HUB_DISABLE_XET=1` during model downloads. |
 
 ### `launch` YAML-free input flags
 
-Used only when running `launch` without a config file (the pipeline writes the
-generated config before running).
+Used when running `launch` without a YAML file:
 
 | Flag | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `--target-sequence SEQ` | one target source | — | Single-chain target sequence. (Multichain sequence input is not wired yet — use a structure.) |
+| `--target-name NAME` | yes | — | Target/campaign display name. |
+| `--target-sequence SEQ` | one target source | — | Single-chain target sequence. |
 | `--target-structure PATH` | one target source | — | PDB/mmCIF target structure. |
-| `--num-designs N` | yes | — | Total number of designs. |
+| `--num-designs N` | yes | — | Total designs to generate. |
 | `--scaffold miniprotein\|scfv\|vhh` | no | `miniprotein` | Binder scaffold. |
-| `--frameworks NAME[,NAME] \| all` | no | all bundled frameworks for scFv/VHH | Bundled framework(s) for the antibody scaffold. |
-| `--target-name NAME` | yes | — | Display name for the target (required for no-YAML launch). |
-| `--chains A,C` | no | all chains | Structure-target chains to include (also `--chains A C`). |
-| `--hotspot A:88,91` | no | none | Hotspot selector; repeatable. |
-| `--binder-target-contact-mode legacy\|mosaic_cdr` | no | `legacy` for miniprotein, `mosaic_cdr` for scFv/VHH | Binder-target contact loss mode. `mosaic_cdr` is scFv/VHH-only. |
-| `--mosaic-cdr-contact-weight X` | no | `0.5` | Weight for Mosaic-style CDR contact loss. Requires `--binder-target-contact-mode mosaic_cdr`. |
-| `--mosaic-cdr-contact-cutoff-angstrom A` | no | `22.0` | Distogram cutoff for Mosaic-style CDR contact loss. Requires `mosaic_cdr`. |
-| `--mosaic-cdr-num-target-contacts N` | no | `3` | Target contacts averaged per CDR residue. Requires `mosaic_cdr`. |
-| `--mosaic-framework-contact-penalty-weight X` | no | `0.0` | Optional framework contact penalty weight. Requires `mosaic_cdr`; default is off. |
-| `--mosaic-framework-contact-penalty-scope auto\|hotspot\|target_all` | no | `auto` | Target scope for the optional framework contact penalty. Requires `mosaic_cdr`. |
+| `--frameworks NAME[,NAME] \| all` | no | all bundled (scFv/VHH) | Bundled antibody framework selection. |
 | `--length 65-150` | no | `65-150` | Miniprotein length or range. |
-| `--steps N` | no | `150` | Optimization steps. Use smaller values only for smoke tests. |
+| `--chains A,C` | no | all chains | Structure-target chains (`--chains A C` also accepted). |
+| `--hotspot A:88,91` | no | none | Hotspot selector (repeatable). |
+| `--steps N` | no | `150` | Optimization steps. |
 | `--seed-start N` | no | `0` | First deterministic seed. |
+| `--binder-target-contact-mode legacy\|mosaic_cdr` | no | `legacy` (miniprotein) / `mosaic_cdr` (scFv, VHH) | Contact loss mode. |
+| `--mosaic-cdr-contact-weight X` | no | `0.5` | Mosaic CDR contact loss weight. |
+| `--mosaic-cdr-contact-cutoff-angstrom A` | no | `22.0` | Mosaic CDR distogram contact cutoff. |
+| `--mosaic-cdr-num-target-contacts N` | no | `3` | Target contacts averaged per CDR residue. |
+| `--mosaic-framework-contact-penalty-weight X` | no | `0.0` | Optional framework-to-target penalty weight. |
+| `--mosaic-framework-contact-penalty-scope auto\|hotspot\|target_all` | no | `auto` | Target scope for framework penalty. |
 
 ### Selection, export, and validation flags
 
-| Command(s) | Flag | Required | Default | Meaning |
-| --- | --- | --- | --- | --- |
-| `launch`, `select` | `--max-designs N` | no | `100` | Size of the ranked shortlist. |
-| `launch`, `select` | `--min-iptm X` | no | `0.6` | Drop designs below this ipTM; set `0` to disable the floor. |
-| `launch`, `select` | `--require-hotspot-contact auto\|always\|never` | no | `auto` | Final hotspot-contact filtering. |
-| `launch` | `--skip-export` | no | off | Aggregate and select, but do not copy selected ESMFold2 structures. |
-| `launch` | `--skip-validation` | no | off | Skip Protenix validation even if the campaign config has a `validation` block. |
-| `export` | `--max-designs N` | no | all selected | Export only the top N ranked designs. |
-| `launch`, `analyze`, `validate` | `--analysis-top-k N` / `--top-k N` | no | `analysis.top_k` (`100`) | Copy up to N eligible paired structures into `ranked_results/top_ranked/`; the compact ranking CSV still contains every eligible design. |
-| `launch`, `analyze`, `validate` | `--analysis-max-binder-rmsd-angstrom X` / `--max-binder-rmsd-angstrom X` | no | `2.5` | Override the target-aligned binder C-alpha RMSD eligibility gate for final consensus ranking. Set YAML `analysis.ranking.max_binder_rmsd_angstrom: null` to disable the gate. |
-| `launch`, `analyze`, `validate` | `--analysis-rmsd-weight X` / `--rmsd-weight X` | no | `0.10` | RMSD agreement share of the final score; set `0` for gate-only behavior. |
-| `launch`, `validate` | `--skip-analysis` | no | off | Skip the combined validation ranking and paired structure copy. |
-| `launch` | `--validation-msa-workers N` | no | 1 if validation config present, else 0 | Background MSA workers run during `launch`. |
-| `launch`, `validate-msa-run`, `validate` | `--msa-max-requests-per-minute N` | no | `5` | Campaign-wide MSA server submit throttle. |
-| `validate`, `validate-run`, `validate-run-multi` | `--validation-batch-size N` | no | `10` | Max Protenix tasks per subprocess (auto-shrinks on multi-GPU to spread small task pools). |
+| Command(s) | Flag | Default | Meaning |
+| --- | --- | --- | --- |
+| `launch`, `select` | `--max-designs N` | `100` | Maximum designs in `esmfold2/selected_designs.csv`. |
+| `launch`, `select` | `--min-iptm X` | `0.6` | Minimum ESMFold2 ipTM floor (`0` disables; also seeds validation floor during `launch`). |
+| `launch`, `select`, `validate-plan`, `validate` | `--require-hotspot-contact auto\|always\|never` | `auto` | Hotspot-contact gating mode. |
+| `launch` | `--skip-export` | off | Skip copying selected ESMFold2 structures. |
+| `launch` | `--skip-validation` | off | Skip validation even if `validation:` is in YAML. |
+| `export` | `--max-designs N` | all selected | Export only the top N selected designs. |
+| `launch`, `validate-plan`, `validate-run`, `validate-run-multi`, `validate`, `validate-check-env` | `--validate-model NAME` (`--model` on `validate*`) | `mol-1` | Primary validation model (`mol-1` or `protenix-v2`). |
+| `launch`, `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--protenix` | off | Also run optional Protenix V2 alongside Mol-1. |
+| `launch`, `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--cf-af3-bin PATH`, `--mol1-weights-dir PATH` | env / auto-detect | Override `cf-af3` executable and Mol-1 weights directory (`--weights-dir` on `check-mol1`). |
+| `launch`, `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--mol1-samples N`, `--mol1-recycles N`, `--mol1-steps N` | `5`, `19`, `200` | Mol-1 diffusion samples, trunk recycles, and denoising steps. |
+| `launch`, `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--mol1-no-fp8` | off | Pass `--no-fp8` to `cf-af3`. |
+| `launch`, `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--no-pose-gate`, `--max-ib-rmsd X`, `--max-epitope-rmsd X`, `--min-fnat X` | enabled, `2.5`, `2.5`, `0.50` | Controls for `interface_v1` pose gating. |
+| `launch`, `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--mol1-batch-size N`, `--mol1-memory-gb N`, `--mol1-timeout-seconds N` | `4`, none, `900` | Mol-1 batching, memory cap, and timeout (`--mol1-timeout-seconds` omitted on `validate-plan`). |
+| `validate-plan`, `validate` | `--validate-top-k N \| all`, `--min-esm-iptm X`, `--max-attempts N` | all, `0.6` (`launch`), `3` | Admission count, ESMFold2 ipTM floor, and retry budget. |
+| `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--min-validation-iptm X`, `--min-validation-ipsae X`, `--use-template auto\|true\|false` | none / `0.6` (`launch`), none, `auto` | Validator pass thresholds and template policy. |
+| `validate-plan`, `validate-run`, `validate-run-multi`, `validate` | `--use-msa`, `--target-msa-mode`, `--binder-msa-mode`, `--msa-server`, `--target-msa-dir`, `--target-msa-map-csv`, `--msa-cache-root`, `--msa-pairing-strategy` | auto / `greedy` | MSA configuration (Protenix uses `binder-msa-mode` and `msa-pairing-strategy`; Mol-1 uses target-only cached MSAs). |
+| `validate-run`, `validate-run-multi`, `validate` | `--protenix-python`, `--protenix-command`, `--protenix-root`, `--protenix-checkpoint-dir`, `--validation-batch-size`, `--seeds`, `--n-sample`, `--n-step`, `--n-cycle`, `--token-limit`, `--timeout-seconds`, `--keep-validation-debug`, `--no-validation-preflight` | env / `10` / `101` / `1` / `200` / `10` / `2560` | Protenix V2 runtime overrides (`--validation-batch-size` auto-shrinks across workers on multi-GPU). |
+| `launch`, `run-multi` | `--validation-msa-workers N`, `--msa-max-requests-per-minute R` | `1` if Protenix MSA prefetch is needed else `0`; `5` | Background Protenix MSA prefetch workers and shared rate limit. |
+| `launch`, `validate`, `analyze` | `--analysis-top-k N` (`--top-k` on `analyze`), `--analysis-max-binder-rmsd-angstrom X` (`--max-binder-rmsd-angstrom`), `--analysis-rmsd-weight X` (`--rmsd-weight`), `--skip-analysis` | `100`, `2.5`, `0.10`, off | Consensus ranking and `ranked_results/top_ranked/` controls. |
 
-When `launch` stops early because of `--max-shards` or
-`--max-shards-per-worker`, it still refreshes aggregate, selection, and export
-outputs from the designs completed so far. Rerun `launch` without the cap,
-either with the same matching config or with the campaign directory, to finish
-the remaining shards.
+When `launch` stops early due to `--max-shards` or `--max-shards-per-worker`,
+it refreshes aggregate, selection, and export outputs from completed shards;
+rerun without the cap to finish the campaign.
 
-## Multi-GPU execution
-
-`--gpus` accepts comma-separated IDs, ranges, or all visible GPUs:
+## Multi-GPU and TPU execution
 
 ```bash
-uv run esmfold2-pipeline run-multi \
-  /path/to/runs/my-campaign-n100 \
-  --esm-repo "$ESM_REPO" \
-  --gpus all
+# Multi-GPU design
+uv run esmfold2-pipeline run-multi /path/to/campaign --esm-repo "$ESM_REPO" --gpus all
+uv run esmfold2-pipeline run-multi /path/to/campaign --esm-repo "$ESM_REPO" --gpus 0-3
 
-uv run esmfold2-pipeline run-multi \
-  /path/to/runs/my-campaign-n100 \
-  --esm-repo "$ESM_REPO" \
-  --gpus 0-3
+# Multi-GPU or multi-chip Cloud TPU validation (Mol-1 default)
+uv run esmfold2-pipeline validate-run-multi /path/to/campaign --gpus all
 ```
 
-Each worker claims pending shards from SQLite. If the process exits nonzero, the
-supervisor records the failed attempt and releases the running shard back to
-`pending` when retry budget remains.
+On NVIDIA hosts, each worker receives `CUDA_VISIBLE_DEVICES=<gpu_id>`. On Cloud
+TPU hosts, `validate-run-multi` automatically isolates each worker to a single
+chip via `TPU_VISIBLE_CHIPS=<chip_id>`, `TPU_CHIPS_PER_HOST_BOUNDS=1,1,1`, and
+`TPU_HOST_BOUNDS=1,1,1`.
 
-Rerunning `run` or `run-multi` in an existing campaign directory also performs
-automatic resume recovery: any `running` shard whose heartbeat is older than
-`max(90 seconds, 3 * heartbeat_interval)` is marked stale and released back to
-`pending` when retry budget remains. Override the threshold with
-`--stale-timeout SECONDS` when needed.
+### Shard lifecycle and recovery
 
-### Shard lifecycle
-
-Each design is one shard in `campaign.sqlite`. Workers claim pending shards and
-move them through this state machine, which is what makes campaigns resumable:
+Each design shard and validation task is tracked in `campaign.sqlite` with
+heartbeats (default every `30` s). Rerunning `run`, `run-multi`,
+`validate-run`, or `validate-run-multi` reclaims any `running` item whose
+heartbeat exceeds `--stale-timeout` (`max(90, 3 * heartbeat_interval)`) back to
+`pending` while retry budget remains. Validation tasks additionally use
+generation-fenced leases (`claim_worker_id` + `attempt_count`) so a delayed
+worker cannot overwrite a reclaimed task.
 
 ```mermaid
 stateDiagram-v2
     [*] --> pending
-    pending --> running: worker claims shard
-    running --> done: design + critic succeed
-    running --> pending: stale heartbeat or nonzero exit (retry budget remains)
+    pending --> running: worker claims item
+    running --> completed: execution succeeds
+    running --> pending: stale heartbeat or nonzero exit (retries remain)
     running --> failed: retries exhausted
-    done --> [*]
+    completed --> [*]
 ```
-
-The heartbeat is written every `--heartbeat-interval` seconds (default `30`)
-while a GPU job is active; `--stale-timeout` controls when an abandoned `running`
-shard is reclaimed.
 
 ## Development checks
 
-Run the unit test suite:
-
 ```bash
+# Unit test suite
 uv run python -m unittest discover -s tests
-```
 
-Run the non-GPU mock vertical slice:
-
-```bash
+# Non-GPU mock vertical slice (design + validation)
 uv run esmfold2-pipeline plan-mock /tmp/mock-campaign
 uv run esmfold2-pipeline run-mock /tmp/mock-campaign
+uv run esmfold2-pipeline validate-plan /tmp/mock-campaign
+uv run esmfold2-pipeline validate-run-mock /tmp/mock-campaign
 uv run esmfold2-pipeline status /tmp/mock-campaign
-```
 
-The mock path is useful for testing the SQLite, retry, artifact, aggregation,
-selection, and export contract without loading ESMFold2.
+# 1-shard real GPU smoke
+uv run esmfold2-pipeline plan-gpu-smoke /tmp/gpu-smoke
+uv run esmfold2-pipeline run-gpu-smoke /tmp/gpu-smoke --esm-repo "$ESM_REPO" --gpu-id 0 --steps 2
+```

@@ -27,6 +27,9 @@ from esmfold2_pipeline.validation import (
     ProtenixTemplateSpec,
     ValidationPlanConfig,
     build_protenix_input_json,
+    check_validation_environment,
+    enqueue_msa_prefetch_for_candidate,
+    plan_msa_prefetch,
     plan_validation_tasks,
     run_local_protenix_validation,
     run_multi_validation,
@@ -45,6 +48,7 @@ from esmfold2_pipeline.validation.target_sequences import effective_target_seque
 from esmfold2_pipeline.validation.workers import (
     _cleanup_failed_worker_scratch,
     _should_cleanup_failed_worker_scratch,
+    _worker_env,
 )
 
 
@@ -657,7 +661,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             root = Path(tmpdir)
             campaign_dir = _run_fake_campaign(root)
             fake_protenix = _write_fake_protenix(root, missing_scoped_iptm=False)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_local_protenix_validation(
                 campaign_dir,
@@ -829,7 +836,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             campaign_dir = _run_fake_campaign(root)
             fake_protenix = _write_fake_protenix_without_summary_ipsae(root)
             fake_ipsae = _write_fake_ipsae_script(root)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_local_protenix_validation(
                 campaign_dir,
@@ -891,7 +901,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             campaign_dir = _run_fake_campaign(root)
             fake_protenix = _write_fake_protenix_without_summary_ipsae(root)
             fake_ipsae = _write_fake_ipsae_script(root)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             cwd = Path.cwd()
             try:
@@ -931,7 +944,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             campaign_dir = _run_fake_campaign(root)
             fake_protenix = _write_fake_protenix_without_summary_ipsae(root)
             fake_ipsae = _write_failing_ipsae_script(root)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_local_protenix_validation(
                 campaign_dir,
@@ -1030,7 +1046,10 @@ class ProtenixRunnerTest(unittest.TestCase):
     def test_validation_task_cannot_complete_before_selected_cif_is_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             campaign_dir = _run_fake_campaign(Path(tmpdir))
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             conn = connect_database(campaign_dir / "campaign.sqlite")
             store = CampaignStore(conn)
@@ -1060,7 +1079,10 @@ class ProtenixRunnerTest(unittest.TestCase):
     def test_promoted_structure_survives_stale_claim_before_task_completion(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             campaign_dir = _run_fake_campaign(Path(tmpdir))
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             conn = connect_database(campaign_dir / "campaign.sqlite")
             store = CampaignStore(conn)
@@ -1163,7 +1185,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             root = Path(tmpdir)
             campaign_dir = _run_fake_campaign(root)
             fake_protenix = _write_fake_protenix(root, missing_scoped_iptm=True)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_local_protenix_validation(
                 campaign_dir,
@@ -1198,7 +1223,10 @@ class ProtenixRunnerTest(unittest.TestCase):
     def test_local_runner_skips_tasks_over_token_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             campaign_dir = _run_fake_campaign(Path(tmpdir))
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_local_protenix_validation(
                 campaign_dir,
@@ -1233,7 +1261,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             msa_dir.mkdir()
             (msa_dir / "non_pairing.a3m").write_text(">query\nGGGG\n>hit\nGGGA\n")
             (msa_dir / "pairing.a3m").write_text(">query\nGGGG\n")
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_local_protenix_validation(
                 campaign_dir,
@@ -1289,7 +1320,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             campaign_dir = _run_fake_campaign(root)
             _write_validation_chain_summary(campaign_dir, hotspot_indices=[1])
             fake_protenix = _write_fake_hotspot_protenix(root)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_local_protenix_validation(
                 campaign_dir,
@@ -1357,7 +1391,10 @@ class ProtenixRunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             campaign_dir = _run_fake_campaign(root)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
             target_dir = campaign_dir / "target"
             target_dir.mkdir(exist_ok=True)
             (target_dir / "chain_summary.json").write_text("{not-json")
@@ -1455,7 +1492,10 @@ class ProtenixRunnerTest(unittest.TestCase):
             root = Path(tmpdir)
             campaign_dir = _run_fake_campaign(root)
             fake_protenix = _write_fake_protenix(root, missing_scoped_iptm=False)
-            plan_validation_tasks(campaign_dir)
+            plan_validation_tasks(
+                campaign_dir,
+                config=ValidationPlanConfig(model_name="protenix-v2"),
+            )
 
             result = run_multi_validation(
                 campaign_dir,
@@ -1515,6 +1555,101 @@ class ProtenixRunnerTest(unittest.TestCase):
             )
 
             self.assertFalse((campaign_dir / ".scratch").exists())
+
+    def test_worker_scratch_cleanup_tpu_env_dispatch_and_mol1_prefetch_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cdir = Path(tmpdir) / "campaign"
+            for name in ("mol1_validation", "protenix_validation"):
+                batch = cdir / ".scratch" / name / "validation_gpu_gpu0_run_456" / "batch_0"
+                batch.mkdir(parents=True)
+                (batch / "m.txt").write_text("x")
+            _cleanup_failed_worker_scratch(cdir, "validation-gpu-gpu0-run-456")
+            self.assertFalse((cdir / ".scratch").exists())
+
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}, clear=False), patch("esmfold2_pipeline.validation.workers.detect_tpu_host", return_value=True):
+            env = _worker_env(gpu_id="2", extra_env=None)
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
+            self.assertEqual((env["TPU_VISIBLE_CHIPS"], env["TPU_HOST_BOUNDS"]), ("2", "1,1,1"))
+            with self.assertRaises(ValueError):
+                _worker_env(gpu_id="bad-chip", extra_env=None)
+
+        s_m1, s_px = object(), object()
+        with patch("esmfold2_pipeline.validation.env.check_mol1_environment", return_value=s_m1) as m1, patch("esmfold2_pipeline.validation.env.check_protenix_environment", return_value=s_px) as px:
+            self.assertIs(check_validation_environment(gpu_id="0"), s_m1)
+            self.assertIs(check_validation_environment("mol-1-fp16", verify_sha256=True), s_m1)
+            self.assertIs(check_validation_environment("protenix-v2", gpu_id="1"), s_px)
+            px.assert_called_once_with(gpu_id="1")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cdir = _run_fake_campaign(Path(tmpdir))
+            with patch("esmfold2_pipeline.validation.msa_prefetch.analyze_vhh_sequence", side_effect=AssertionError("no VHH MSA")):
+                enq = enqueue_msa_prefetch_for_candidate(cdir, candidate_id="sequence_target_mp_seed0", model_name="mol-1", validation_config_override={"msa": {"use_msa": True, "target": "server", "binder": "auto"}})
+                planned = plan_msa_prefetch(cdir, validation_config_override={"model": "mol-1", "msa": {"use_msa": True, "target": "server", "binder": "auto"}})
+            self.assertTrue(enq.skipped and enq.queued_jobs == 0 and planned.queued_jobs == 0)
+
+    def test_protenix_worker_filters_model_hash_and_handles_lease_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cdir = _run_fake_campaign(root)
+            with connect_database(cdir / "campaign.sqlite") as conn:
+                store = CampaignStore(conn)
+                for rank, (vid, model, cfg_hash) in enumerate((("v_m1", "mol-1", "h_m1"), ("v_px_b", "protenix-v2", "h_b"), ("v_px_a", "protenix-v2", "h_a")), 1):
+                    store.create_validation_task(validation_id=vid, candidate_id="sequence_target_mp_seed0", model_name=model, validation_config_hash=cfg_hash, selection_rank=rank)
+            res = run_local_protenix_validation(
+                cdir, worker_id="px-filt",
+                config=ProtenixRunnerConfig(model_name="protenix-v2", validation_config_hash="h_a", protenix_command=(sys.executable, str(_write_fake_hotspot_protenix(root))), batch_size=4, n_sample=1),
+            )
+            self.assertEqual((res.completed_tasks, res.failed_tasks), (1, 0))
+            with connect_database(cdir / "campaign.sqlite") as conn:
+                rows = dict(conn.execute("SELECT validation_id, status FROM validation_tasks").fetchall())
+            self.assertEqual(rows, {"v_m1": "pending", "v_px_b": "pending", "v_px_a": "completed"})
+
+        # Stale worker lease loss must not overwrite replacement worker artifact or DB row.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cdir = _run_fake_campaign(root)
+            db_path = cdir / "campaign.sqlite"
+            with connect_database(db_path) as conn:
+                CampaignStore(conn).create_validation_task(validation_id="val_px_race", candidate_id="sequence_target_mp_seed0", model_name="protenix-v2", validation_config_hash="h_race", selection_rank=1)
+            sentinel_rel = "validation/protenix_v2/structures/passing/sequence_target_mp_seed0__protenix_v2__sample00.cif"
+            sentinel_path = cdir / sentinel_rel
+            fake_script = root / "fake_px_stale.py"
+            fake_script.write_text(
+                f"""import argparse, json, math
+from pathlib import Path
+from esmfold2_pipeline.db import CampaignStore, connect_database
+p = argparse.ArgumentParser()
+for a in ("--input_json_path","--dump_dir","--seeds","--model_name","--sample_diffusion.N_sample","--sample_diffusion.N_step","--model.N_cycle","--need_atom_confidence","--use_msa","--use_template","--load_checkpoint_dir"):
+    p.add_argument(a, default=None)
+args = p.parse_args()
+seed = int(args.seeds.split(",")[0])
+for s in json.loads(Path(args.input_json_path).read_text()):
+    pd = Path(args.dump_dir) / s["name"] / f"seed_{{seed}}" / "predictions"
+    pd.mkdir(parents=True, exist_ok=True)
+    (pd / f"{{s['name']}}_summary_confidence_sample_0.json").write_text(json.dumps({{"iptm": 0.9, "ptm": 0.55, "ranking_score": 0.8, "chain_pair_iptm": [[0.0, 0.8], [0.8, 0.0]], "chain_pair_ipsae": [[0.0, 0.65], [0.65, 0.0]]}}))
+    (pd / f"{{s['name']}}_full_data_sample_0.json").write_text(json.dumps({{"token_pair_pae": [[0.0, 1.0], [1.0, 0.0]], "atom_plddt": [0.9, 0.9], "token_asym_id": [0, 1], "token_has_frame": [True, True], "token_pair_tm_expected": [[0.0, 0.8], [0.8, 0.0]], "token_pair_tm_normalization_count": 2}}))
+    (pd / f"{{s['name']}}_sample_0.cif").write_text("data_stale\\n#\\n")
+conn = connect_database({str(db_path)!r}); store = CampaignStore(conn)
+store.recover_stale_validation_tasks(stale_before="9999-01-01T00:00:00.000Z")
+active = store.claim_next_pending_validation_task(worker_id="px-active", model_name="protenix-v2")
+Path({str(sentinel_path)!r}).parent.mkdir(parents=True, exist_ok=True)
+Path({str(sentinel_path)!r}).write_bytes(b"px_active\\n")
+am = {{"validation_iptm": 0.94, "validation_passed": True}}
+store.record_validation_structure(validation_id=active.validation_id, structure_id="seed101_sample0", candidate_id=active.candidate_id, model_name=active.model_name, seed=101, sample_rank=0, status="passing", structure_path={sentinel_rel!r}, metrics=am)
+store.complete_validation_task(validation_id=active.validation_id, attempt_id=active.attempt_id, output_structure_path={sentinel_rel!r}, metrics=am, worker_id="px-active", expected_attempt_count=active.attempt_count)
+conn.close()
+"""
+            )
+            res = run_local_protenix_validation(
+                cdir, worker_id="px-stale",
+                config=ProtenixRunnerConfig(model_name="protenix-v2", protenix_command=(sys.executable, str(fake_script)), n_sample=1, env={"PYTHONPATH": os.pathsep.join(sys.path)}),
+            )
+            self.assertEqual((res.completed_tasks, res.failed_tasks, res.recorded_structures), (0, 0, 0))
+            self.assertEqual(sentinel_path.read_bytes(), b"px_active\n")
+            with connect_database(db_path) as conn:
+                r = conn.execute("SELECT status, claim_worker_id, attempt_count, iptm FROM validation_tasks WHERE validation_id='val_px_race'").fetchone()
+            self.assertEqual((r["status"], r["claim_worker_id"], r["attempt_count"]), ("completed", "px-active", 2))
+            self.assertAlmostEqual(r["iptm"], 0.94)
 
 
 def _run_fake_campaign(root: Path) -> Path:
